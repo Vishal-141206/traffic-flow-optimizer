@@ -3,6 +3,7 @@ Signal phase controller with emergency override, pedestrian logic, and offsets.
 """
 import time
 from datetime import datetime
+from dataclasses import dataclass, field
 from typing import Dict, Any, List
 
 from config import (
@@ -30,6 +31,56 @@ from utils.traffic_helpers import (
     is_low_traffic,
 )
 from decision import TrafficDecisionEngine
+
+DEBUG = True
+
+
+@dataclass
+class TrafficState:
+    """Compact, explainable traffic state used by UI and debugging."""
+    lane_counts: Dict[str, int] = field(default_factory=lambda: {lane: 0 for lane in LANE_IDS})
+    signal_state: Dict[str, str] = field(default_factory=lambda: {lane: "RED" for lane in LANE_IDS})
+    current_phase: str = "GREEN"
+    emergency_active: bool = False
+    timers: Dict[str, int] = field(default_factory=lambda: {"countdown": 0})
+    movement_counts: Dict[str, int] = field(default_factory=lambda: {"NS": 0, "EW": 0})
+    direction_counts: Dict[str, int] = field(default_factory=lambda: {"NORTH_SOUTH": 0, "EAST_WEST": 0})
+    current_movement: str = "NS"
+    next_phase: str = "GREEN"
+    active_direction: str = "NORTH_SOUTH"
+    active_lane: str = "Lane 1"
+    predicted_counts: Dict[str, int] = field(default_factory=lambda: {lane: 0 for lane in LANE_IDS})
+    network_states: Dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_session_state(cls, state: Dict[str, Any]) -> "TrafficState":
+        lane_counts = state.get("current_stats", {}).get("lane_counts", {lane: 0 for lane in LANE_IDS})
+        return cls(
+            lane_counts=dict(lane_counts),
+            signal_state=dict(state.get("signal_state", {lane: "RED" for lane in LANE_IDS})),
+            current_phase=state.get("signal_phase_mode", "GREEN"),
+            emergency_active=bool(state.get("emergency_active", False)),
+            timers={"countdown": int(state.get("signal_countdown_s", 0))},
+            movement_counts=dict(state.get("current_stats", {}).get("movement_counts", {"NS": 0, "EW": 0})),
+            direction_counts=dict(
+                state.get("current_stats", {}).get("direction_counts", {"NORTH_SOUTH": 0, "EAST_WEST": 0})
+            ),
+            current_movement=state.get("signal_current_movement", "NS"),
+            next_phase=state.get("current_stats", {}).get("next_phase", "GREEN"),
+            active_direction=state.get("signal_current_direction", "NORTH_SOUTH"),
+            active_lane=state.get("current_stats", {}).get("active_lane", "Lane 1"),
+            predicted_counts=dict(state.get("predicted_counts", {lane: 0 for lane in LANE_IDS})),
+            network_states=dict(state.get("current_stats", {}).get("network_states", {})),
+        )
+
+    def apply_to_session_state(self, state: Dict[str, Any]) -> None:
+        state["traffic_state"] = self
+        state["signal_state"] = dict(self.signal_state)
+        state["signal_phase_mode"] = self.current_phase
+        state["signal_countdown_s"] = int(self.timers.get("countdown", 0))
+        state["signal_current_movement"] = self.current_movement
+        state["signal_current_direction"] = self.active_direction
+        state["predicted_counts"] = dict(self.predicted_counts)
 
 
 class TrafficController:
@@ -138,11 +189,17 @@ class TrafficController:
             state["emergency_movement_locked"] = None
         return state["emergency_active"]
 
-    def control_signals(self, lane_counts: Dict[str, int], state: Dict[str, Any]) -> Dict[str, Any]:
+    def control_signals(
+        self,
+        lane_counts: Dict[str, int],
+        state: Dict[str, Any],
+        decision: Dict[str, Any] | None = None,
+    ) -> Dict[str, Any]:
         self.ensure_state(state)
         now = time.time()
 
-        decision = self.decision_engine.decide_next_phase(lane_counts, state)
+        # Step 3: Decision -> choose movement priority (NS/EW)
+        decision = decision or self.decision_engine.decide_next_phase(lane_counts, state)
         movement_counts = decision["movement_counts"]
         direction_counts = decision["direction_counts"]
         ranked_moves = decision["ranked_movements"]
@@ -420,3 +477,79 @@ class TrafficController:
             state["intersection_lane_counts"][int_id] = lane_counts
 
         return per_intersection
+
+
+def run_pipeline(frame, session_state: Dict[str, Any], manual_emergency: bool = False) -> Dict[str, Any]:
+    """
+    Single readable pipeline:
+    frame -> detection -> lane_counts -> decision -> controller -> output.
+    """
+    detection_service = session_state["detection_service"]
+    decision_engine = session_state["decision_engine"]
+    controller = session_state["traffic_controller"]
+    controller.ensure_state(session_state)
+
+    # Step 1: Detect vehicles
+    detection_payload = detection_service.detect_vehicles(frame)
+    result = detection_payload["result"]
+    lane_counts = detection_payload["lane_counts"]
+    emergency_vehicles = detection_payload["emergency_vehicles"]
+
+    # Step 2: Handle emergency state
+    controller.handle_emergency(
+        session_state,
+        manual_trigger=manual_emergency,
+        emergency_vehicles=emergency_vehicles,
+        frame_width=frame.shape[1],
+    )
+
+    # Step 3: Decide movement priority (NS/EW)
+    decision = decision_engine.decide_next_phase(lane_counts, session_state)
+
+    # Step 4: Apply signal phase machine
+    signal_output = controller.control_signals(lane_counts, session_state, decision=decision)
+    network_states = controller.update_multi_intersection_state(
+        lane_counts, emergency_vehicles, frame.shape[1], session_state
+    )
+
+    predicted_counts = {
+        lane: max(0, lane_counts.get(lane, 0) + ((idx % 3) - 1))
+        for idx, lane in enumerate(LANE_IDS)
+    }
+    traffic_state = TrafficState(
+        lane_counts=dict(lane_counts),
+        signal_state=dict(signal_output["signal_state"]),
+        current_phase=signal_output["signal_phase"],
+        emergency_active=bool(session_state.get("emergency_active", False)),
+        timers={"countdown": int(signal_output["countdown"])},
+        movement_counts=dict(signal_output["movement_counts"]),
+        direction_counts=dict(signal_output["direction_counts"]),
+        current_movement=signal_output["current_movement"],
+        next_phase=signal_output["next_phase"],
+        active_direction=signal_output["active_direction"],
+        active_lane=signal_output["active_lane"],
+        predicted_counts=predicted_counts,
+        network_states=network_states,
+    )
+    traffic_state.apply_to_session_state(session_state)
+
+    if DEBUG:
+        print(
+            "[DEBUG] lane_counts=", traffic_state.lane_counts,
+            "| direction_counts=", traffic_state.direction_counts,
+            "| chosen_movement=", decision["chosen_movement"],
+            "| phase=", traffic_state.current_phase,
+            "| next=", traffic_state.next_phase,
+            "| emergency=", traffic_state.emergency_active,
+        )
+
+    return {
+        "result": result,
+        "emergency_vehicles": emergency_vehicles,
+        "lane_counts": lane_counts,
+        "decision": decision,
+        "signal_output": signal_output,
+        "network_states": network_states,
+        "predicted_counts": predicted_counts,
+        "traffic_state": traffic_state,
+    }
