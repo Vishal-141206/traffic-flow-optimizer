@@ -88,25 +88,47 @@ Urban traffic congestion costs economies billions annually in lost productivity,
 ## Project Structure
 
 ```
-traffic-optimizer/
-├── app.py                      # Main Streamlit dashboard
+traffic-flow-optimizer/
+├── app.py                      # Main Streamlit dashboard (UI only)
 ├── config.py                   # Centralized configuration management
+├── detection.py                # Detection service wrapper
+├── decision.py                 # Traffic decision engine (movement priority)
+├── controller.py               # Signal phase controller & pipeline
+├── api.py                      # REST API endpoints (FastAPI)
 ├── requirements.txt            # Dependency specifications
 │
 ├── models/                     # AI/ML model implementations
+│   ├── __init__.py             # Package exports
 │   ├── vehicle_detection.py    # YOLOv8 inference pipeline
 │   ├── traffic_forecasting.py  # LSTM prediction engine
 │   ├── incident_detection.py   # Anomaly detection algorithms
-│   └── signal_coordination.py  # Multi-intersection controller
+│   └── signal_coordination.py  # Multi-intersection coordinator
 │
 ├── utils/                      # Support modules
+│   ├── __init__.py             # Package exports
 │   ├── video_processor.py      # Video stream handling
-│   └── data_handler.py         # Data persistence layer
+│   ├── data_handler.py         # Data persistence layer
+│   └── traffic_helpers.py      # Lane/movement calculation helpers
 │
 ├── data/                       # Runtime data storage
 ├── weights/                    # Pre-trained model weights
 └── logs/                       # Application logging
 ```
+
+### Core Pipeline Architecture
+
+```
+frame → detection.py → decision.py → controller.py → UI output
+         (YOLO)       (NS/EW priority)  (phase machine)
+```
+
+| Module | Responsibility |
+|--------|----------------|
+| `app.py` | UI rendering, video playback, Streamlit widgets |
+| `detection.py` | Vehicle detection service using YOLOv8 |
+| `decision.py` | Movement priority calculation with fairness |
+| `controller.py` | Phase machine (GREEN→YELLOW→RED), emergency override |
+| `config.py` | All constants and environment configuration |
 
 ---
 
@@ -210,6 +232,44 @@ if processor.connect():
     for frame in processor.get_frames():
         # Process each frame through detection pipeline
         detections = detector.detect(frame)
+```
+
+---
+
+## REST API
+
+A lightweight FastAPI backend is included for external integration.
+
+### Running the API Server
+
+```bash
+uvicorn api:app --reload --host 0.0.0.0 --port 8000
+```
+
+### Endpoints
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/process_frame` | POST | Process lane counts and get signal state |
+| `/trigger_emergency` | POST | Manually trigger emergency corridor |
+
+### Example Usage
+
+```python
+import requests
+
+# Process lane counts
+response = requests.post("http://localhost:8000/process_frame", json={
+    "lane_counts": {"Lane 1": 5, "Lane 2": 3, "Lane 3": 8, "Lane 4": 2},
+    "trigger_emergency": False
+})
+print(response.json())
+# Returns: signal_state, movement_counts, phase_state, countdown, etc.
+
+# Trigger emergency
+response = requests.post("http://localhost:8000/trigger_emergency", json={
+    "duration_s": 30
+})
 ```
 
 ---

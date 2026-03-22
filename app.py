@@ -8,8 +8,7 @@ import numpy as np
 import plotly.express as px
 import plotly.graph_objects as go
 import plotly.io as pio
-from plotly.subplots import make_subplots
-from datetime import datetime, timedelta
+from datetime import datetime
 import time
 import cv2
 import os
@@ -23,16 +22,14 @@ from streamlit_webrtc import webrtc_streamer, VideoProcessorBase, RTCConfigurati
 # Import custom modules
 from config import (
     CAMERA_FEEDS,
-    DENSITY_THRESHOLDS,
     SIGNAL_TIMING,
-    DASHBOARD_REFRESH_RATE,
     MOVEMENT_GROUPS,
 )
 from models.vehicle_detection import VehicleDetector, EmergencyVehicleDetector
 from models.traffic_forecasting import TrafficForecaster
 from models.incident_detection import IncidentDetector, LaneDetector, EmergencyVehicleTracker
 from models.signal_coordination import (
-    MultiIntersectionCoordinator, create_demo_network, 
+    create_demo_network,
     AdaptiveSignalController, SignalPhase
 )
 from utils.data_handler import TrafficDataHandler, SignalOptimizer, generate_demo_data
@@ -327,179 +324,86 @@ st.markdown("""
 
 # Initialize session state
 def init_session_state():
-    """Initialize all session state variables"""
-    if 'data_handler' not in st.session_state:
-        st.session_state.data_handler = TrafficDataHandler()
+    """
+    Initialize session state variables.
+
+    SIMPLIFIED ARCHITECTURE:
+    - UI state: video, display, demo data
+    - Core services: detector, forecaster, controller
+    - Traffic state: managed by TrafficController.ensure_state()
+
+    Most traffic logic state is now managed by controller.ensure_state()
+    to avoid duplication and keep this function focused on UI concerns.
+    """
+    # ==================== CORE SERVICES ====================
+    # These must be initialized first as other components depend on them
     if 'detector' not in st.session_state:
         st.session_state.detector = VehicleDetector()
-    if 'forecaster' not in st.session_state:
-        st.session_state.forecaster = TrafficForecaster()
-    if 'signal_optimizer' not in st.session_state:
-        st.session_state.signal_optimizer = SignalOptimizer()
-    if 'emergency_active' not in st.session_state:
-        st.session_state.emergency_active = False
-    if 'demo_data_generated' not in st.session_state:
-        st.session_state.demo_data_generated = False
-    if 'live_detections' not in st.session_state:
-        st.session_state.live_detections = []
-    # New modules
-    if 'incident_detector' not in st.session_state:
-        st.session_state.incident_detector = IncidentDetector()
-    if 'lane_detector' not in st.session_state:
-        st.session_state.lane_detector = LaneDetector(num_lanes=4)
-    if 'coordinator' not in st.session_state:
-        st.session_state.coordinator = create_demo_network()
-    if 'adaptive_controller' not in st.session_state:
-        st.session_state.adaptive_controller = AdaptiveSignalController(st.session_state.coordinator)
-    if 'emergency_tracker' not in st.session_state:
-        st.session_state.emergency_tracker = EmergencyVehicleTracker()
-    if 'incidents' not in st.session_state:
-        st.session_state.incidents = []
-    if 'active_corridors' not in st.session_state:
-        st.session_state.active_corridors = []
-    if 'lane_ids' not in st.session_state:
-        st.session_state.lane_ids = ["Lane 1", "Lane 2", "Lane 3", "Lane 4"]
-    if 'last_green_lane' not in st.session_state:
-        st.session_state.last_green_lane = None
-    if 'lane_wait_cycles' not in st.session_state:
-        st.session_state.lane_wait_cycles = {lane: 0 for lane in st.session_state.lane_ids}
-    if 'signal_state' not in st.session_state:
-        st.session_state.signal_state = {lane: "RED" for lane in st.session_state.lane_ids}
-    if 'green_times' not in st.session_state:
-        st.session_state.green_times = {lane: 10 for lane in st.session_state.lane_ids}
-    if 'predicted_counts' not in st.session_state:
-        st.session_state.predicted_counts = {lane: 0 for lane in st.session_state.lane_ids}
-    if 'emergency_sequence_idx' not in st.session_state:
-        st.session_state.emergency_sequence_idx = 0
-    if 'emergency_until' not in st.session_state:
-        st.session_state.emergency_until = 0.0
-    if 'emergency_reason' not in st.session_state:
-        st.session_state.emergency_reason = ""
-    if 'fps_buffer' not in st.session_state:
-        st.session_state.fps_buffer = []
     if 'emergency_detector' not in st.session_state:
         st.session_state.emergency_detector = EmergencyVehicleDetector()
-    if 'video_playing' not in st.session_state:
-        st.session_state.video_playing = False
-    if 'video_temp_path' not in st.session_state:
-        st.session_state.video_temp_path = None
-    if 'video_upload_signature' not in st.session_state:
-        st.session_state.video_upload_signature = None
-    if 'video_frame_idx' not in st.session_state:
-        st.session_state.video_frame_idx = 0
-    if 'video_total_frames' not in st.session_state:
-        st.session_state.video_total_frames = 1
-    if 'video_frame_skip' not in st.session_state:
-        st.session_state.video_frame_skip = 2
-    if 'video_error_message' not in st.session_state:
-        st.session_state.video_error_message = ""
-    if 'last_display_frame_rgb' not in st.session_state:
-        st.session_state.last_display_frame_rgb = None
-    if 'video_capture' not in st.session_state:
-        st.session_state.video_capture = None
-    if 'video_source_fps' not in st.session_state:
-        st.session_state.video_source_fps = 24.0
-    if 'video_last_step_ts' not in st.session_state:
-        st.session_state.video_last_step_ts = 0.0
-    if 'signal_last_switch_ts' not in st.session_state:
-        st.session_state.signal_last_switch_ts = 0.0
-    if 'signal_switch_interval_s' not in st.session_state:
-        st.session_state.signal_switch_interval_s = 8.0
-    if 'signal_countdown_s' not in st.session_state:
-        st.session_state.signal_countdown_s = 0
-    if 'signal_phase_mode' not in st.session_state:
-        st.session_state.signal_phase_mode = "GREEN"
-    if 'signal_current_lane' not in st.session_state:
-        st.session_state.signal_current_lane = None
-    if 'signal_target_lane' not in st.session_state:
-        st.session_state.signal_target_lane = None
-    if 'signal_phase_started_ts' not in st.session_state:
-        st.session_state.signal_phase_started_ts = 0.0
-    if 'signal_yellow_duration_s' not in st.session_state:
-        st.session_state.signal_yellow_duration_s = 2.5
-    if 'signal_red_duration_s' not in st.session_state:
-        st.session_state.signal_red_duration_s = 1.0
-    if 'signal_green_min_s' not in st.session_state:
-        st.session_state.signal_green_min_s = 5.0
-    if 'signal_green_max_s' not in st.session_state:
-        st.session_state.signal_green_max_s = 25.0
-    if 'prev_emergency_active' not in st.session_state:
-        st.session_state.prev_emergency_active = False
-    if 'emergency_last_seen_ts' not in st.session_state:
-        st.session_state.emergency_last_seen_ts = 0.0
-    if 'emergency_lane' not in st.session_state:
-        st.session_state.emergency_lane = None
-    if 'emergency_direction_locked' not in st.session_state:
-        st.session_state.emergency_direction_locked = None
-    if 'direction_wait_cycles' not in st.session_state:
-        st.session_state.direction_wait_cycles = {"NORTH_SOUTH": 0, "EAST_WEST": 0}
-    if 'signal_current_direction' not in st.session_state:
-        st.session_state.signal_current_direction = "NORTH_SOUTH"
-    if 'signal_target_direction' not in st.session_state:
-        st.session_state.signal_target_direction = "NORTH_SOUTH"
-    if 'signal_current_movement' not in st.session_state or st.session_state.signal_current_movement not in MOVEMENT_GROUPS:
-        st.session_state.signal_current_movement = "NS"
-    if 'signal_target_movement' not in st.session_state or st.session_state.signal_target_movement not in MOVEMENT_GROUPS:
-        st.session_state.signal_target_movement = "NS"
-    if 'movement_wait_cycles' not in st.session_state:
-        st.session_state.movement_wait_cycles = {k: 0 for k in MOVEMENT_GROUPS.keys()}
-    if 'pedestrian_phase_every_s' not in st.session_state:
-        st.session_state.pedestrian_phase_every_s = 35.0
-    if 'pedestrian_last_phase_ts' not in st.session_state:
-        st.session_state.pedestrian_last_phase_ts = 0.0
-    if 'pedestrian_phase_duration_s' not in st.session_state:
-        st.session_state.pedestrian_phase_duration_s = 5.0
-    if 'pedestrian_active' not in st.session_state:
-        st.session_state.pedestrian_active = False
-    if 'pedestrian_phase_started_ts' not in st.session_state:
-        st.session_state.pedestrian_phase_started_ts = 0.0
-    if 'emergency_movement_locked' not in st.session_state:
-        st.session_state.emergency_movement_locked = None
-    if 'emergency_stage_started_ts' not in st.session_state:
-        st.session_state.emergency_stage_started_ts = 0.0
-    if 'network_nodes' not in st.session_state:
-        st.session_state.network_nodes = {
-            "INT_001": {"pos": (0, 0)},
-            "INT_002": {"pos": (1, 0)},
-            "INT_003": {"pos": (0, 1)},
-            "INT_004": {"pos": (1, 1)},
-        }
-    if 'network_graph' not in st.session_state:
-        st.session_state.network_graph = {
-            "INT_001": ["INT_002", "INT_003"],
-            "INT_002": ["INT_001", "INT_004"],
-            "INT_003": ["INT_001", "INT_004"],
-            "INT_004": ["INT_002", "INT_003"],
-        }
-    if 'current_intersection_id' not in st.session_state:
-        st.session_state.current_intersection_id = "INT_001"
-    if 'network_offsets' not in st.session_state:
-        st.session_state.network_offsets = {
-            "INT_001": 0.0,
-            "INT_002": 4.0,
-            "INT_003": 8.0,
-            "INT_004": 12.0,
-        }
-    if 'intersection_states' not in st.session_state:
-        st.session_state.intersection_states = {}
-    if 'intersection_lane_counts' not in st.session_state:
-        st.session_state.intersection_lane_counts = {}
-    if 'emergency_direction' not in st.session_state:
-        st.session_state.emergency_direction = None
-    if 'emergency_route' not in st.session_state:
-        st.session_state.emergency_route = []
-    if 'active_intersections' not in st.session_state:
-        st.session_state.active_intersections = []
-    if 'signal_command_log' not in st.session_state:
-        st.session_state.signal_command_log = []
+    if 'forecaster' not in st.session_state:
+        st.session_state.forecaster = TrafficForecaster()
+    if 'data_handler' not in st.session_state:
+        st.session_state.data_handler = TrafficDataHandler()
+    if 'signal_optimizer' not in st.session_state:
+        st.session_state.signal_optimizer = SignalOptimizer()
+
+    # ==================== PIPELINE SERVICES ====================
+    # Main processing pipeline: detection -> decision -> controller
     if 'detection_service' not in st.session_state:
-        st.session_state.detection_service = DetectionService(st.session_state.detector, st.session_state.emergency_detector)
+        st.session_state.detection_service = DetectionService(
+            st.session_state.detector,
+            st.session_state.emergency_detector
+        )
     if 'decision_engine' not in st.session_state:
         st.session_state.decision_engine = TrafficDecisionEngine()
     if 'traffic_controller' not in st.session_state:
         st.session_state.traffic_controller = TrafficController(st.session_state.decision_engine)
     if 'traffic_state' not in st.session_state:
         st.session_state.traffic_state = TrafficState()
+
+    # ==================== MULTI-INTERSECTION ====================
+    if 'coordinator' not in st.session_state:
+        st.session_state.coordinator = create_demo_network()
+    if 'adaptive_controller' not in st.session_state:
+        st.session_state.adaptive_controller = AdaptiveSignalController(st.session_state.coordinator)
+    if 'incident_detector' not in st.session_state:
+        st.session_state.incident_detector = IncidentDetector()
+    if 'lane_detector' not in st.session_state:
+        st.session_state.lane_detector = LaneDetector(num_lanes=4)
+    if 'emergency_tracker' not in st.session_state:
+        st.session_state.emergency_tracker = EmergencyVehicleTracker()
+
+    # ==================== UI STATE ====================
+    # Demo and display
+    st.session_state.setdefault('demo_data_generated', False)
+    st.session_state.setdefault('incidents', [])
+    st.session_state.setdefault('active_corridors', [])
+    st.session_state.setdefault('current_stats', {'total': 0, 'counts': {}, 'lane_counts': {}})
+    st.session_state.setdefault('fps_buffer', [])
+
+    # Video playback state
+    st.session_state.setdefault('video_playing', False)
+    st.session_state.setdefault('video_temp_path', None)
+    st.session_state.setdefault('video_upload_signature', None)
+    st.session_state.setdefault('video_frame_idx', 0)
+    st.session_state.setdefault('video_total_frames', 1)
+    st.session_state.setdefault('video_frame_skip', 2)
+    st.session_state.setdefault('video_error_message', "")
+    st.session_state.setdefault('last_display_frame_rgb', None)
+    st.session_state.setdefault('video_capture', None)
+    st.session_state.setdefault('video_source_fps', 24.0)
+    st.session_state.setdefault('video_last_step_ts', 0.0)
+
+    # Signal timing config (for settings page)
+    st.session_state.setdefault('signal_green_min_s', 5.0)
+    st.session_state.setdefault('signal_green_max_s', 25.0)
+    st.session_state.setdefault('signal_yellow_duration_s', 2.5)
+    st.session_state.setdefault('signal_red_duration_s', 1.0)
+
+    # Initialize all traffic state via controller (fills in any missing values)
+    # This handles: lane_ids, signal_state, green_times, phases, emergency, pedestrian, etc.
+    st.session_state.traffic_controller.ensure_state(st.session_state)
 
 
 class VideoTransformer(VideoProcessorBase):
@@ -1065,7 +969,8 @@ def step_video_frame(manual_emergency=False):
 
     # Read-and-skip strategy with persistent capture for smoother real-time playback
     frame = None
-    effective_frame_skip = 1 if st.session_state.emergency_active else max(1, st.session_state.video_frame_skip)
+    # Always honor user-selected frame skip from the UI slider.
+    effective_frame_skip = max(1, int(st.session_state.get("video_frame_skip", 1)))
     for _ in range(effective_frame_skip):
         ret, candidate = cap.read()
         if not ret or candidate is None:
@@ -1219,8 +1124,7 @@ def render_live_detection():
             ["Upload Video", "Upload Image", "Test Frame", "Webcam"],
             horizontal=True
         )
-        frame_skip = st.slider("Process every N frames", 1, 10, st.session_state.video_frame_skip)
-        st.session_state.video_frame_skip = frame_skip
+        st.slider("Process every N frames", 1, 10, key="video_frame_skip")
 
         if source_type == "Upload Image":
             uploaded_file = st.file_uploader("Upload a traffic image", type=['jpg', 'jpeg', 'png', 'bmp', 'webp'])
@@ -1510,10 +1414,10 @@ def render_signal_control():
                 options=list(nodes.keys()),
                 default=list(nodes.keys())[:3]
             )
-            target_speed = st.slider("Target Speed (km/h)", 30, 60, 40)
-        
+            _target_speed = st.slider("Target Speed (km/h)", 30, 60, 40)
+
         with col2:
-            direction = st.selectbox("Wave Direction", ["North-South", "East-West", "Custom"])
+            _direction = st.selectbox("Wave Direction", ["North-South", "East-West", "Custom"])
             if st.button("Calculate Green Wave", use_container_width=True):
                 if len(wave_intersections) >= 2:
                     # cycle-aware offset model for local demo
@@ -1558,7 +1462,7 @@ def render_signal_control():
                     index=default_index,
                     key=f"phase_{int_id}"
                 )
-                if st.button(f"Apply", key=f"apply_{int_id}"):
+                if st.button("Apply", key=f"apply_{int_id}"):
                     if int_id in st.session_state.intersection_states:
                         st.session_state.intersection_states[int_id]["phase"] = new_phase
                         st.session_state.intersection_states[int_id]["phase_started_ts"] = time.time()
@@ -1665,7 +1569,7 @@ def render_emergency():
         st.subheader(" Recent Emergency Events")
         
         data = st.session_state.data_handler.traffic_data
-        emergency_data = data[data['emergency_detected'] == True].tail(10)
+        emergency_data = data[data['emergency_detected']].tail(10)
         
         if len(emergency_data) > 0:
             display_df = emergency_data[['timestamp', 'intersection_id', 'direction']].copy()
@@ -1770,7 +1674,7 @@ def render_emergency():
             with st.expander(f"Corridor {idx + 1}: {'  '.join(corridor['path'])}"):
                 st.write(f"**Direction:** {corridor['direction']}")
                 st.write(f"**Activated:** {corridor['activated_at'].strftime('%H:%M:%S')}")
-                if st.button(f"Deactivate", key=f"deactivate_{idx}"):
+                if st.button("Deactivate", key=f"deactivate_{idx}"):
                     st.session_state.coordinator.deactivate_emergency_corridor(corridor['path'])
                     st.session_state.active_corridors.pop(idx)
                     st.rerun()
@@ -1789,7 +1693,7 @@ def render_settings():
         col1, col2 = st.columns(2)
         
         with col1:
-            confidence = st.slider(
+            _confidence = st.slider(
                 "Detection Confidence Threshold",
                 min_value=0.1,
                 max_value=1.0,
@@ -1797,8 +1701,8 @@ def render_settings():
                 step=0.05,
                 help="Minimum confidence score for vehicle detection"
             )
-            
-            iou_threshold = st.slider(
+
+            _iou_threshold = st.slider(
                 "IOU Threshold",
                 min_value=0.1,
                 max_value=1.0,
@@ -1806,17 +1710,17 @@ def render_settings():
                 step=0.05,
                 help="Intersection over Union threshold for NMS"
             )
-        
+
         with col2:
-            frame_skip = st.slider(
+            _frame_skip = st.slider(
                 "Frame Skip",
                 min_value=1,
                 max_value=30,
                 value=5,
                 help="Process every Nth frame for efficiency"
             )
-            
-            resize_width = st.number_input(
+
+            _resize_width = st.number_input(
                 "Frame Width",
                 min_value=320,
                 max_value=1920,
