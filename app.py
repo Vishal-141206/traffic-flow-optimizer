@@ -26,6 +26,7 @@ from config import (
     DENSITY_THRESHOLDS,
     SIGNAL_TIMING,
     DASHBOARD_REFRESH_RATE,
+    MOVEMENT_GROUPS,
 )
 from models.vehicle_detection import VehicleDetector, EmergencyVehicleDetector
 from models.traffic_forecasting import TrafficForecaster
@@ -852,24 +853,38 @@ def send_signal_to_controller(intersection_id, state, duration):
 def process_frame(frame, manual_emergency=False):
     """UI-only processor: call the single logic pipeline and render overlays."""
     # Step 1-4 pipeline (detection -> decision -> controller) happens in one place.
-    pipeline = run_pipeline(frame, st.session_state, manual_emergency=manual_emergency)
-    result = pipeline["result"]
-    lane_counts = pipeline["lane_counts"]
-    emergency_vehicles = pipeline["emergency_vehicles"]
-    signal_output = pipeline["signal_output"]
-    traffic_state = pipeline["traffic_state"]
-    emergency_active = traffic_state.emergency_active
-    network_states = traffic_state.network_states
-    signal_state = traffic_state.signal_state
-    predicted_counts = pipeline["predicted_counts"]
-    green_times = signal_output["green_times"]
-    ranked_items = signal_output["ranked"]
-    active_lane = signal_output["active_lane"]
-    active_direction = signal_output["active_direction"]
-    direction_counts = signal_output["direction_counts"]
-    movement_counts = signal_output["movement_counts"]
-    current_movement = signal_output["current_movement"]
-    next_phase = signal_output["next_phase"]
+    try:
+        pipeline = run_pipeline(frame, st.session_state, manual_emergency=manual_emergency)
+        result = pipeline["result"]
+        lane_counts = pipeline["lane_counts"]
+        emergency_vehicles = pipeline["emergency_vehicles"]
+        signal_output = pipeline["signal_output"]
+        traffic_state = pipeline["traffic_state"]
+        emergency_active = traffic_state.emergency_active
+        network_states = traffic_state.network_states
+        signal_state = traffic_state.signal_state
+        predicted_counts = pipeline["predicted_counts"]
+        green_times = signal_output["green_times"]
+        ranked_items = signal_output["ranked"]
+        active_lane = signal_output["active_lane"]
+        active_direction = signal_output["active_direction"]
+        direction_counts = signal_output["direction_counts"]
+        movement_counts = signal_output["movement_counts"]
+        current_movement = signal_output["current_movement"]
+        next_phase = signal_output["next_phase"]
+    except Exception as exc:
+        st.session_state.video_error_message = f"Pipeline failed: {exc}"
+        annotated = frame.copy()
+        cv2.putText(
+            annotated,
+            "Pipeline error - check configuration/logs",
+            (10, 28),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.65,
+            (0, 0, 255),
+            2,
+        )
+        return annotated
 
     annotated = result.frame.copy()
     h, w = annotated.shape[:2]
