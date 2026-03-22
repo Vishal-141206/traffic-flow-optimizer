@@ -29,12 +29,37 @@ VEHICLE_CLASSES = {
     1: "bicycle"
 }
 
-# Emergency vehicle detection (color-based)
+# Emergency vehicle detection (color-based) - Legacy
 EMERGENCY_COLORS = {
     "red": [(0, 100, 100), (10, 255, 255)],      # Fire truck, ambulance lights
     "blue": [(100, 100, 100), (130, 255, 255)],  # Police lights
     "white": [(0, 0, 200), (180, 30, 255)]       # Ambulance body
 }
+
+# -------- Hybrid Ambulance Detection (Stage 2) --------
+# Confirmation frames required before triggering emergency
+AMBULANCE_CONFIRM_FRAMES = int(os.getenv("AMBULANCE_CONFIRM_FRAMES", "3"))
+
+# Color thresholds for ambulance classification
+AMBULANCE_WHITE_RATIO_MIN = float(os.getenv("AMBULANCE_WHITE_RATIO_MIN", "0.25"))  # Min white coverage
+AMBULANCE_RED_RATIO_MIN = float(os.getenv("AMBULANCE_RED_RATIO_MIN", "0.03"))      # Min red coverage
+AMBULANCE_CROSS_RATIO_MIN = float(os.getenv("AMBULANCE_CROSS_RATIO_MIN", "0.15"))  # Red cross pattern score
+
+# Shape constraints
+AMBULANCE_MIN_AREA = int(os.getenv("AMBULANCE_MIN_AREA", "3000"))  # Minimum bbox area in pixels
+AMBULANCE_ASPECT_RATIO_RANGE = (
+    float(os.getenv("AMBULANCE_ASPECT_RATIO_MIN", "1.2")),
+    float(os.getenv("AMBULANCE_ASPECT_RATIO_MAX", "4.0"))
+)
+
+# Flashing light detection
+AMBULANCE_FLASH_DETECT_ENABLED = os.getenv("AMBULANCE_FLASH_DETECT", "true").lower() == "true"
+
+# Debug mode
+DEBUG_AMBULANCE = os.getenv("DEBUG_AMBULANCE", "true").lower() == "true"
+
+# Use CNN classifier (requires torch, optional)
+AMBULANCE_USE_CNN = os.getenv("AMBULANCE_USE_CNN", "false").lower() == "true"
 
 # Traffic density thresholds
 DENSITY_THRESHOLDS = {

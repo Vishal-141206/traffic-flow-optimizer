@@ -1,0 +1,501 @@
+"""
+Hybrid Ambulance Classifier - Stage 2 Verification
+Uses lightweight heuristics + optional CNN for ambulance detection.
+
+Pipeline:
+    Stage 1: YOLO detects generic vehicles (car, bus, truck)
+    Stage 2: This classifier verifies if vehicle is an ambulance
+
+FIXES IMPLEMENTED:
+- Shape constraint is MANDATORY
+- Require confirm_count >= 3 AND confidence > 0.6
+- Persistence: keep confirmed for 2 seconds after last seen
+- Ignore small bounding boxes (noise filtering)
+- Reduced color dependence, increased shape + cross weight
+"""
+import cv2
+import numpy as np
+from typing import Dict, List, Tuple, Optional
+from dataclasses import dataclass, field
+from collections import deque
+import time
+
+# Try to import lightweight classifier (optional)
+try:
+    import torch
+    import torch.nn as nn
+    TORCH_AVAILABLE = True
+except ImportError:
+    TORCH_AVAILABLE = False
+
+from config import (
+    AMBULANCE_CONFIRM_FRAMES,
+    AMBULANCE_WHITE_RATIO_MIN,
+    AMBULANCE_RED_RATIO_MIN,
+    AMBULANCE_CROSS_RATIO_MIN,
+    AMBULANCE_MIN_AREA,
+    AMBULANCE_ASPECT_RATIO_RANGE,
+    AMBULANCE_FLASH_DETECT_ENABLED,
+    DEBUG_AMBULANCE,
+)
+
+# Confidence threshold for final detection
+AMBULANCE_CONFIDENCE_THRESHOLD = 0.6
+# Persistence duration after ambulance disappears (seconds)
+AMBULANCE_PERSISTENCE_S = 2.0
+# Minimum bbox dimensions to filter noise
+AMBULANCE_MIN_WIDTH = 50
+AMBULANCE_MIN_HEIGHT = 30
+
+
+@dataclass
+class AmbulanceCandidate:
+    """Represents a potential ambulance detection."""
+    vehicle_id: int
+    bbox: Tuple[int, int, int, int]
+    center: Tuple[int, int]
+    confidence: float
+    is_confirmed: bool = False
+    confirm_count: int = 0
+    last_seen_frame: int = 0
+    last_seen_time: float = field(default_factory=time.time)
+    features: Dict[str, float] = field(default_factory=dict)
+    confidence_history: deque = field(default_factory=lambda: deque(maxlen=10))
+
+
+class LightweightAmbulanceCNN(nn.Module):
+    """Tiny CNN for ambulance classification (optional)."""
+    def __init__(self):
+        super().__init__()
+        self.features = nn.Sequential(
+            nn.Conv2d(3, 16, 3, padding=1),
+            nn.ReLU(),
+            nn.MaxPool2d(2),
+            nn.Conv2d(16, 32, 3, padding=1),
+            nn.ReLU(),
+            nn.MaxPool2d(2),
+            nn.Conv2d(32, 64, 3, padding=1),
+            nn.ReLU(),
+            nn.MaxPool2d(2),
+        )
+        self.classifier = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(64 * 8 * 8, 128),
+            nn.ReLU(),
+            nn.Dropout(0.3),
+            nn.Linear(128, 1),
+            nn.Sigmoid(),
+        )
+
+    def forward(self, x):
+        x = self.features(x)
+        x = self.classifier(x)
+        return x
+
+
+class AmbulanceClassifier:
+    """
+    Hybrid ambulance classifier with STRICT validation.
+
+    Decision criteria (ALL must pass):
+    1. Shape constraints MANDATORY (aspect ratio, min area)
+    2. confirm_count >= AMBULANCE_CONFIRM_FRAMES (default 3)
+    3. confidence > AMBULANCE_CONFIDENCE_THRESHOLD (0.6)
+
+    Features (reweighted - less color, more shape/pattern):
+    - Shape score: 30%
+    - Cross pattern: 25%
+    - White color: 15%
+    - Red color: 10%
+    - Emergency lights: 10%
+    - Flashing: 10%
+    """
+
+    def __init__(self, use_cnn: bool = False, model_path: Optional[str] = None):
+        self.use_cnn = use_cnn and TORCH_AVAILABLE
+        self.model = None
+
+        # Tracking
+        self.candidates: Dict[int, AmbulanceCandidate] = {}
+        self.frame_count = 0
+        self.prev_frame_brightness: Dict[int, float] = {}
+
+        # Color ranges in HSV
+        self.color_ranges = {
+            "white": {"lower": np.array([0, 0, 180]), "upper": np.array([180, 40, 255])},
+            "red_low": {"lower": np.array([0, 100, 100]), "upper": np.array([10, 255, 255])},
+            "red_high": {"lower": np.array([160, 100, 100]), "upper": np.array([180, 255, 255])},
+            "blue": {"lower": np.array([100, 100, 100]), "upper": np.array([130, 255, 255])},
+            "orange": {"lower": np.array([10, 100, 100]), "upper": np.array([25, 255, 255])},
+        }
+
+        if self.use_cnn:
+            self._load_cnn_model(model_path)
+
+    def _load_cnn_model(self, model_path: Optional[str]):
+        if not TORCH_AVAILABLE:
+            return
+        self.model = LightweightAmbulanceCNN()
+        self.model.eval()
+        if model_path:
+            try:
+                self.model.load_state_dict(torch.load(model_path, map_location="cpu"))
+            except Exception:
+                self.model = None
+
+    def _check_shape_constraints(self, bbox: Tuple[int, int, int, int]) -> Tuple[bool, float]:
+        """MANDATORY shape check - rejects if fails."""
+        x1, y1, x2, y2 = bbox
+        width = x2 - x1
+        height = y2 - y1
+        area = width * height
+
+        # Filter noise - too small
+        if width < AMBULANCE_MIN_WIDTH or height < AMBULANCE_MIN_HEIGHT:
+            return False, 0.0
+
+        # Area check
+        if area < AMBULANCE_MIN_AREA:
+            return False, 0.0
+
+        # Aspect ratio check
+        aspect_ratio = width / height if height > 0 else 0
+        min_ar, max_ar = AMBULANCE_ASPECT_RATIO_RANGE
+
+        if not (min_ar <= aspect_ratio <= max_ar):
+            return False, 0.0
+
+        # Calculate shape score
+        ideal_ratio = (min_ar + max_ar) / 2
+        shape_score = 1.0 - min(1.0, abs(aspect_ratio - ideal_ratio) / ideal_ratio)
+
+        # Bonus for larger vehicles (ambulances are typically large)
+        size_bonus = min(0.2, area / 50000)
+        shape_score = min(1.0, shape_score + size_bonus)
+
+        return True, shape_score
+
+    def _analyze_colors(self, crop: np.ndarray) -> Dict[str, float]:
+        if crop.size == 0:
+            return {"white": 0, "red": 0, "blue": 0, "orange": 0}
+
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        total_pixels = crop.shape[0] * crop.shape[1]
+        ratios = {}
+
+        # White ratio
+        white_mask = cv2.inRange(hsv, self.color_ranges["white"]["lower"], self.color_ranges["white"]["upper"])
+        ratios["white"] = np.sum(white_mask > 0) / total_pixels
+
+        # Red ratio
+        red_low = cv2.inRange(hsv, self.color_ranges["red_low"]["lower"], self.color_ranges["red_low"]["upper"])
+        red_high = cv2.inRange(hsv, self.color_ranges["red_high"]["lower"], self.color_ranges["red_high"]["upper"])
+        ratios["red"] = np.sum(cv2.bitwise_or(red_low, red_high) > 0) / total_pixels
+
+        # Blue ratio
+        blue_mask = cv2.inRange(hsv, self.color_ranges["blue"]["lower"], self.color_ranges["blue"]["upper"])
+        ratios["blue"] = np.sum(blue_mask > 0) / total_pixels
+
+        # Orange ratio
+        orange_mask = cv2.inRange(hsv, self.color_ranges["orange"]["lower"], self.color_ranges["orange"]["upper"])
+        ratios["orange"] = np.sum(orange_mask > 0) / total_pixels
+
+        return ratios
+
+    def _detect_red_cross(self, crop: np.ndarray) -> float:
+        """Detect red cross/stripe pattern."""
+        if crop.size == 0 or crop.shape[0] < 20 or crop.shape[1] < 20:
+            return 0.0
+
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        red_low = cv2.inRange(hsv, self.color_ranges["red_low"]["lower"], self.color_ranges["red_low"]["upper"])
+        red_high = cv2.inRange(hsv, self.color_ranges["red_high"]["lower"], self.color_ranges["red_high"]["upper"])
+        red_mask = cv2.bitwise_or(red_low, red_high)
+
+        # Morphological analysis for stripe/cross pattern
+        kernel_h = cv2.getStructuringElement(cv2.MORPH_RECT, (crop.shape[1] // 3, 5))
+        kernel_v = cv2.getStructuringElement(cv2.MORPH_RECT, (5, crop.shape[0] // 3))
+
+        horizontal = cv2.morphologyEx(red_mask, cv2.MORPH_OPEN, kernel_h)
+        vertical = cv2.morphologyEx(red_mask, cv2.MORPH_OPEN, kernel_v)
+
+        h_ratio = np.sum(horizontal > 0) / red_mask.size if red_mask.size > 0 else 0
+        v_ratio = np.sum(vertical > 0) / red_mask.size if red_mask.size > 0 else 0
+
+        # Stripe (horizontal) or cross (both)
+        if h_ratio > 0.01 or v_ratio > 0.01:
+            return min(1.0, max(h_ratio, v_ratio) * 15 + min(h_ratio, v_ratio) * 10)
+        return 0.0
+
+    def _detect_flashing_lights(self, crop: np.ndarray, vehicle_id: int) -> float:
+        if not AMBULANCE_FLASH_DETECT_ENABLED:
+            return 0.0
+
+        h = crop.shape[0]
+        top_region = crop[:h // 3, :]
+        if top_region.size == 0:
+            return 0.0
+
+        gray = cv2.cvtColor(top_region, cv2.COLOR_BGR2GRAY)
+        current_brightness = np.mean(gray)
+        prev_brightness = self.prev_frame_brightness.get(vehicle_id, current_brightness)
+        brightness_change = abs(current_brightness - prev_brightness)
+        self.prev_frame_brightness[vehicle_id] = current_brightness
+
+        return min(1.0, brightness_change / 40.0)
+
+    def _calculate_confidence(self, colors: Dict[str, float], cross: float,
+                               flash: float, shape: float, cnn: float) -> float:
+        """
+        Reweighted confidence calculation.
+        Less dependence on color, more on shape and patterns.
+        """
+        # New weights (shape + cross = 55%)
+        score = (
+            0.30 * shape +                                          # Shape: 30%
+            0.25 * cross +                                          # Cross/stripe: 25%
+            0.15 * min(1.0, colors.get("white", 0) * 1.5) +        # White: 15%
+            0.10 * min(1.0, colors.get("red", 0) * 4) +            # Red: 10%
+            0.10 * min(1.0, (colors.get("blue", 0) + colors.get("orange", 0)) * 3) +  # Lights: 10%
+            0.10 * flash                                            # Flashing: 10%
+        )
+
+        # CNN override if confident
+        if cnn > 0.7:
+            score = 0.4 * score + 0.6 * cnn
+
+        return min(1.0, score)
+
+    def is_ambulance(self, crop: np.ndarray, bbox: Tuple[int, int, int, int],
+                     vehicle_id: Optional[int] = None) -> Tuple[bool, float, Dict[str, float]]:
+        """
+        Determine if vehicle crop is an ambulance.
+        Shape constraint is MANDATORY - instant rejection if fails.
+        """
+        if crop.size == 0:
+            return False, 0.0, {}
+
+        features = {}
+
+        # 1. MANDATORY shape check (instant rejection)
+        valid_shape, shape_score = self._check_shape_constraints(bbox)
+        features["shape_score"] = shape_score
+        if not valid_shape:
+            if DEBUG_AMBULANCE:
+                print(f"[AmbulanceClassifier] id={vehicle_id} REJECTED: shape constraints failed")
+            return False, 0.0, features
+
+        # 2. Color analysis
+        color_ratios = self._analyze_colors(crop)
+        features.update({f"color_{k}": v for k, v in color_ratios.items()})
+
+        # 3. Cross/stripe detection (high weight)
+        cross_score = self._detect_red_cross(crop)
+        features["cross_score"] = cross_score
+
+        # 4. Flash detection
+        flash_score = self._detect_flashing_lights(crop, vehicle_id) if vehicle_id else 0.0
+        features["flash_score"] = flash_score
+
+        # 5. CNN prediction
+        cnn_score = 0.0
+        if self.use_cnn and self.model is not None:
+            try:
+                resized = cv2.resize(crop, (64, 64))
+                rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+                tensor = torch.from_numpy(rgb).float() / 255.0
+                tensor = tensor.permute(2, 0, 1).unsqueeze(0)
+                with torch.no_grad():
+                    cnn_score = self.model(tensor).item()
+            except Exception:
+                pass
+        features["cnn_score"] = cnn_score
+
+        # Calculate confidence
+        confidence = self._calculate_confidence(color_ratios, cross_score, flash_score, shape_score, cnn_score)
+        features["confidence"] = confidence
+
+        # STRICT detection criteria
+        is_positive = (
+            confidence >= AMBULANCE_CONFIDENCE_THRESHOLD and
+            shape_score >= 0.4 and
+            (color_ratios["white"] >= AMBULANCE_WHITE_RATIO_MIN or cross_score >= 0.2)
+        )
+
+        if DEBUG_AMBULANCE:
+            print(f"[AmbulanceClassifier] id={vehicle_id} shape={shape_score:.2f} "
+                  f"white={color_ratios['white']:.2f} red={color_ratios['red']:.2f} "
+                  f"cross={cross_score:.2f} conf={confidence:.2f} -> {is_positive}")
+
+        return is_positive, confidence, features
+
+    def update_tracking(self, detections: List[Tuple[int, Tuple[int, int, int, int], bool, float]]) -> List[AmbulanceCandidate]:
+        """
+        Update tracking with confirmation logic and persistence.
+
+        Requirements for confirmation:
+        - confirm_count >= AMBULANCE_CONFIRM_FRAMES (default 3)
+        - confidence > AMBULANCE_CONFIDENCE_THRESHOLD (0.6)
+
+        Persistence:
+        - Keep confirmed ambulance active for AMBULANCE_PERSISTENCE_S after last seen
+        """
+        self.frame_count += 1
+        now = time.time()
+        confirmed = []
+
+        for vehicle_id, bbox, is_ambulance, confidence in detections:
+            if vehicle_id not in self.candidates:
+                self.candidates[vehicle_id] = AmbulanceCandidate(
+                    vehicle_id=vehicle_id,
+                    bbox=bbox,
+                    center=((bbox[0] + bbox[2]) // 2, (bbox[1] + bbox[3]) // 2),
+                    confidence=confidence,
+                )
+
+            candidate = self.candidates[vehicle_id]
+            candidate.bbox = bbox
+            candidate.center = ((bbox[0] + bbox[2]) // 2, (bbox[1] + bbox[3]) // 2)
+            candidate.last_seen_frame = self.frame_count
+            candidate.last_seen_time = now
+            candidate.confidence_history.append(confidence)
+
+            if is_ambulance and confidence >= AMBULANCE_CONFIDENCE_THRESHOLD:
+                candidate.confirm_count += 1
+                # Use smoothed confidence (average of last N)
+                candidate.confidence = sum(candidate.confidence_history) / len(candidate.confidence_history)
+            else:
+                # Slower decay
+                candidate.confirm_count = max(0, candidate.confirm_count - 0.5)
+
+            # Check confirmation criteria
+            if candidate.confirm_count >= AMBULANCE_CONFIRM_FRAMES and candidate.confidence >= AMBULANCE_CONFIDENCE_THRESHOLD:
+                candidate.is_confirmed = True
+                confirmed.append(candidate)
+
+            if DEBUG_AMBULANCE and is_ambulance:
+                print(f"[Tracking] id={vehicle_id} count={candidate.confirm_count:.1f}/{AMBULANCE_CONFIRM_FRAMES} "
+                      f"conf={candidate.confidence:.2f} confirmed={candidate.is_confirmed}")
+
+        # Add persisted candidates (still active even if not seen this frame)
+        for vid, candidate in self.candidates.items():
+            if candidate.is_confirmed and candidate not in confirmed:
+                time_since_seen = now - candidate.last_seen_time
+                if time_since_seen < AMBULANCE_PERSISTENCE_S:
+                    confirmed.append(candidate)
+                    if DEBUG_AMBULANCE:
+                        print(f"[Persistence] id={vid} still active ({time_since_seen:.1f}s since last seen)")
+
+        # Clean up stale candidates
+        stale_ids = [
+            vid for vid, c in self.candidates.items()
+            if now - c.last_seen_time > AMBULANCE_PERSISTENCE_S + 1.0
+        ]
+        for vid in stale_ids:
+            del self.candidates[vid]
+            self.prev_frame_brightness.pop(vid, None)
+
+        return confirmed
+
+    def reset(self):
+        self.candidates.clear()
+        self.prev_frame_brightness.clear()
+        self.frame_count = 0
+
+
+class HybridAmbulanceDetector:
+    """Main interface for hybrid ambulance detection."""
+
+    def __init__(self, use_cnn: bool = False):
+        self.classifier = AmbulanceClassifier(use_cnn=use_cnn)
+        self.vehicle_id_counter = 0
+        self.vehicle_id_map: Dict[Tuple[int, int], int] = {}
+
+    def _get_vehicle_id(self, center: Tuple[int, int], threshold: int = 50) -> int:
+        for prev_center, vid in list(self.vehicle_id_map.items()):
+            dist = np.sqrt((center[0] - prev_center[0])**2 + (center[1] - prev_center[1])**2)
+            if dist < threshold:
+                del self.vehicle_id_map[prev_center]
+                self.vehicle_id_map[center] = vid
+                return vid
+
+        self.vehicle_id_counter += 1
+        self.vehicle_id_map[center] = self.vehicle_id_counter
+        return self.vehicle_id_counter
+
+    def detect(self, frame: np.ndarray, vehicles: List) -> Tuple[List, bool, Optional[str], float]:
+        """
+        Run hybrid detection.
+
+        Returns:
+            (emergency_vehicles, emergency_detected, emergency_lane, max_confidence)
+        """
+        detections = []
+        emergency_vehicles = []
+        max_confidence = 0.0
+
+        for vehicle in vehicles:
+            x1, y1, x2, y2 = vehicle.bbox
+            h, w = frame.shape[:2]
+            x1, y1 = max(0, x1), max(0, y1)
+            x2, y2 = min(w, x2), min(h, y2)
+
+            if x2 <= x1 or y2 <= y1:
+                continue
+
+            # Filter small/noisy detections
+            if (x2 - x1) < AMBULANCE_MIN_WIDTH or (y2 - y1) < AMBULANCE_MIN_HEIGHT:
+                continue
+
+            crop = frame[y1:y2, x1:x2]
+            vehicle_id = self._get_vehicle_id(vehicle.center)
+
+            is_amb, confidence, features = self.classifier.is_ambulance(crop, vehicle.bbox, vehicle_id)
+            detections.append((vehicle_id, vehicle.bbox, is_amb, confidence))
+
+            if is_amb:
+                vehicle.ambulance_confidence = confidence
+                vehicle.ambulance_features = features
+
+        # Apply confirmation logic with persistence
+        confirmed = self.classifier.update_tracking(detections)
+
+        # Match confirmed candidates to vehicles
+        for candidate in confirmed:
+            for vehicle in vehicles:
+                vx = (vehicle.bbox[0] + vehicle.bbox[2]) // 2
+                vy = (vehicle.bbox[1] + vehicle.bbox[3]) // 2
+                cx, cy = candidate.center
+                if abs(vx - cx) < 50 and abs(vy - cy) < 50:
+                    vehicle.ambulance_confidence = candidate.confidence
+                    emergency_vehicles.append(vehicle)
+                    max_confidence = max(max_confidence, candidate.confidence)
+                    break
+
+        emergency_detected = len(emergency_vehicles) > 0
+        emergency_lane = None
+
+        if emergency_detected and emergency_vehicles:
+            largest = max(emergency_vehicles, key=lambda v: v.area)
+            frame_width = frame.shape[1]
+            x_center = largest.center[0]
+            lane_width = frame_width / 4
+            lane_idx = int(x_center / lane_width)
+            emergency_lane = f"Lane {min(4, lane_idx + 1)}"
+
+        return emergency_vehicles, emergency_detected, emergency_lane, max_confidence
+
+    def reset(self):
+        self.classifier.reset()
+        self.vehicle_id_counter = 0
+        self.vehicle_id_map.clear()
+
+
+def is_ambulance(crop: np.ndarray, bbox: Tuple[int, int, int, int] = None) -> bool:
+    """Simple function to check if an image crop is an ambulance."""
+    if bbox is None:
+        h, w = crop.shape[:2]
+        bbox = (0, 0, w, h)
+    classifier = AmbulanceClassifier()
+    is_amb, conf, _ = classifier.is_ambulance(crop, bbox)
+    return is_amb and conf >= AMBULANCE_CONFIDENCE_THRESHOLD

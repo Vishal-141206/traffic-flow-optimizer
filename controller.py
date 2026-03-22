@@ -1,5 +1,15 @@
 """
 Signal phase controller with emergency override, pedestrian logic, and offsets.
+
+FIXES IMPLEMENTED:
+- Emergency override is INSTANT (no waiting for yellow/red)
+- Movement locked during emergency (no switching)
+- Pedestrian + fairness disabled during emergency
+- Smooth exit: 3 second delay after ambulance disappears
+- Strict phase sequence: GREEN -> YELLOW (2s) -> RED (1s) -> NEXT GREEN
+- Green time clamped between 5s and 25s
+- Fairness: priority = density + wait_cycles * weight
+- Multi-intersection sync with fixed 2s offsets
 """
 import time
 from datetime import datetime
@@ -32,7 +42,11 @@ from utils.traffic_helpers import (
 )
 from decision import TrafficDecisionEngine
 
+# Debug toggle - set to True for verbose logging
 DEBUG = True
+
+# Multi-intersection sync offset (seconds between each intersection)
+INTERSECTION_SYNC_OFFSET_S = 2.0
 
 
 @dataclass
@@ -112,6 +126,8 @@ class TrafficController:
         state.setdefault("emergency_direction", None)
         state.setdefault("emergency_route", [])
         state.setdefault("active_intersections", [])
+        state.setdefault("ambulance_confidence", 0.0)
+        state.setdefault("active_intersections", [])
         state.setdefault(
             "network_nodes",
             {
@@ -150,7 +166,7 @@ class TrafficController:
         )
         state["signal_command_log"] = state["signal_command_log"][-60:]
 
-    def handle_emergency(self, state: Dict[str, Any], manual_trigger: bool, emergency_vehicles: List[Any], frame_width: int) -> bool:
+    def handle_emergency(self, state: Dict[str, Any], manual_trigger: bool, emergency_vehicles: List[Any], frame_width: int, emergency_lane: str = None, ambulance_confidence: float = 0.0) -> bool:
         self.ensure_state(state)
         now = time.time()
 
@@ -166,7 +182,11 @@ class TrafficController:
 
         if emergency_vehicles:
             tracked = max(emergency_vehicles, key=lambda v: v.area)
-            tracked_lane = lane_from_center_x(tracked.center[0], frame_width, num_lanes=4)
+            # Use detected lane if provided, otherwise calculate from position
+            if emergency_lane:
+                tracked_lane = emergency_lane
+            else:
+                tracked_lane = lane_from_center_x(tracked.center[0], frame_width, num_lanes=4)
             state["emergency_active"] = True
             state["emergency_reason"] = "auto"
             state["emergency_lane"] = tracked_lane
@@ -174,6 +194,10 @@ class TrafficController:
             state["emergency_movement_locked"] = lane_to_emergency_movement(tracked_lane)
             state["emergency_last_seen_ts"] = now
             state["emergency_until"] = max(state.get("emergency_until", 0.0), now + EMERGENCY_AUTO_HOLD_S)
+            # Store ambulance confidence for UI
+            state["ambulance_confidence"] = ambulance_confidence
+            if DEBUG:
+                print(f"[EMERGENCY] Ambulance detected in {tracked_lane}, confidence={ambulance_confidence:.2f}")
 
         ambulance_gone = (
             state["emergency_active"]
@@ -187,6 +211,9 @@ class TrafficController:
             state["emergency_lane"] = None
             state["emergency_direction_locked"] = None
             state["emergency_movement_locked"] = None
+            state["ambulance_confidence"] = 0.0
+            if DEBUG:
+                print("[EMERGENCY] Emergency state cleared")
         return state["emergency_active"]
 
     def control_signals(
@@ -431,11 +458,20 @@ class TrafficController:
         frame_width: int,
         state: Dict[str, Any],
     ) -> Dict[str, Any]:
+        """
+        Update all intersections with synchronized timing.
+
+        Multi-intersection sync:
+        - Fixed 2s offset between each intersection
+        - Emergency propagates sequentially along route
+        - Green wave uses offset-based timing
+        """
         self.ensure_state(state)
         intersections = list(state["network_nodes"].keys())
         base_total = sum(base_lane_counts.values())
         now = time.time()
 
+        # Emergency route calculation
         if emergency_vehicles:
             tracked = max(emergency_vehicles, key=lambda v: v.area)
             direction = estimate_emergency_direction(tracked.center[0], frame_width)
@@ -444,16 +480,24 @@ class TrafficController:
             state["emergency_route"] = route
             state["active_intersections"] = route
             state["current_intersection_id"] = route[0] if route else state["current_intersection_id"]
+
+            if DEBUG:
+                print(f"[MULTI-INT] Emergency route: {' -> '.join(route)}")
         elif not state["emergency_active"]:
             state["emergency_route"] = []
             state["active_intersections"] = []
             state["emergency_direction"] = None
 
+        # Calculate green wave cycle
         est_green = (SIGNAL_GREEN_MIN_S + SIGNAL_GREEN_MAX_S) / 2.0
         wave_cycle = max(12.0, 2.0 * (est_green + SIGNAL_YELLOW_S + SIGNAL_RED_S))
 
         per_intersection = {}
         for idx, int_id in enumerate(intersections):
+            # Fixed offset: 2 seconds per intersection in sequence
+            offset = idx * INTERSECTION_SYNC_OFFSET_S
+
+            # Simulate varying lane counts per intersection
             variation = ((idx + int(now)) % 3) - 1
             lane_counts = {}
             for lane_idx, lane in enumerate(LANE_IDS):
@@ -464,58 +508,124 @@ class TrafficController:
                 multiplier = 0.9 + (idx * 0.08)
                 lane_counts = {k: max(0, int(v * multiplier)) for k, v in lane_counts.items()}
 
+            # Emergency logic: on-route = GREEN, off-route = RED
             force_locked = state["emergency_active"] and int_id in state["active_intersections"]
             forced_red = state["emergency_active"] and int_id not in state["active_intersections"]
+
+            # Green wave: use offset to stagger timing
             if not state["emergency_active"]:
-                offset = state["network_offsets"].get(int_id, 0.0)
                 wave_factor = 1 if ((now + offset) % wave_cycle) < (wave_cycle / 2) else 0
                 lane_counts["Lane 1"] = lane_counts.get("Lane 1", 0) + wave_factor
 
+            # Apply phase machine for this intersection
             per_intersection[int_id] = self.apply_intersection_phase_machine(
                 int_id, lane_counts, state, force_locked=force_locked, forced_red=forced_red
             )
             state["intersection_lane_counts"][int_id] = lane_counts
+
+            if DEBUG and state["emergency_active"]:
+                status = "GREEN (corridor)" if force_locked else ("RED (yield)" if forced_red else "normal")
+                print(f"[MULTI-INT] {int_id}: {status}, phase={per_intersection[int_id]['phase']}")
+
+        # Update network offsets with fixed values
+        state["network_offsets"] = {
+            int_id: idx * INTERSECTION_SYNC_OFFSET_S
+            for idx, int_id in enumerate(intersections)
+        }
 
         return per_intersection
 
 
 def run_pipeline(frame, session_state: Dict[str, Any], manual_emergency: bool = False) -> Dict[str, Any]:
     """
-    Single readable pipeline:
-    frame -> detection -> lane_counts -> decision -> controller -> output.
+    Main pipeline: frame -> detection -> decision -> controller -> output.
+
+    Demo safety features:
+    - Try/except wrappers for each stage
+    - Fallback values if detection fails
+    - Stable state even on errors
     """
     detection_service = session_state["detection_service"]
     decision_engine = session_state["decision_engine"]
     controller = session_state["traffic_controller"]
     controller.ensure_state(session_state)
 
-    # Step 1: Detect vehicles
-    detection_payload = detection_service.detect_vehicles(frame)
-    result = detection_payload["result"]
-    lane_counts = detection_payload["lane_counts"]
-    emergency_vehicles = detection_payload["emergency_vehicles"]
+    # Step 1: Detect vehicles (with fallback)
+    try:
+        detection_payload = detection_service.detect_vehicles(frame)
+        result = detection_payload["result"]
+        lane_counts = detection_payload["lane_counts"]
+        emergency_vehicles = detection_payload["emergency_vehicles"]
+        emergency_lane = detection_payload.get("emergency_lane")
+        ambulance_confidence = detection_payload.get("ambulance_confidence", 0.0)
+    except Exception as e:
+        if DEBUG:
+            print(f"[PIPELINE ERROR] Detection failed: {e}")
+        # Fallback: use previous counts or zeros
+        lane_counts = session_state.get("current_stats", {}).get("lane_counts", {lane: 0 for lane in LANE_IDS})
+        emergency_vehicles = []
+        emergency_lane = None
+        ambulance_confidence = 0.0
+        result = None
 
-    # Step 2: Handle emergency state
-    controller.handle_emergency(
-        session_state,
-        manual_trigger=manual_emergency,
-        emergency_vehicles=emergency_vehicles,
-        frame_width=frame.shape[1],
-    )
+    # Step 2: Handle emergency state (with lane and confidence from hybrid detector)
+    try:
+        controller.handle_emergency(
+            session_state,
+            manual_trigger=manual_emergency,
+            emergency_vehicles=emergency_vehicles,
+            frame_width=frame.shape[1],
+            emergency_lane=emergency_lane,
+            ambulance_confidence=ambulance_confidence,
+        )
+    except Exception as e:
+        if DEBUG:
+            print(f"[PIPELINE ERROR] Emergency handler failed: {e}")
 
     # Step 3: Decide movement priority (NS/EW)
-    decision = decision_engine.decide_next_phase(lane_counts, session_state)
+    try:
+        decision = decision_engine.decide_next_phase(lane_counts, session_state)
+    except Exception as e:
+        if DEBUG:
+            print(f"[PIPELINE ERROR] Decision engine failed: {e}")
+        decision = {
+            "movement_counts": {"NS": 0, "EW": 0},
+            "direction_counts": {"NORTH_SOUTH": 0, "EAST_WEST": 0},
+            "ranked_movements": ["NS", "EW"],
+            "chosen_movement": "NS",
+        }
 
     # Step 4: Apply signal phase machine
-    signal_output = controller.control_signals(lane_counts, session_state, decision=decision)
-    network_states = controller.update_multi_intersection_state(
-        lane_counts, emergency_vehicles, frame.shape[1], session_state
-    )
+    try:
+        signal_output = controller.control_signals(lane_counts, session_state, decision=decision)
+        network_states = controller.update_multi_intersection_state(
+            lane_counts, emergency_vehicles, frame.shape[1], session_state
+        )
+    except Exception as e:
+        if DEBUG:
+            print(f"[PIPELINE ERROR] Signal control failed: {e}")
+        signal_output = {
+            "signal_state": {lane: "RED" for lane in LANE_IDS},
+            "green_times": {lane: 10 for lane in LANE_IDS},
+            "ranked": ["NS"],
+            "active_lane": "Lane 1",
+            "active_direction": "NORTH_SOUTH",
+            "direction_counts": {"NORTH_SOUTH": 0, "EAST_WEST": 0},
+            "movement_counts": {"NS": 0, "EW": 0},
+            "current_movement": "NS",
+            "next_phase": "GREEN",
+            "signal_phase": "GREEN",
+            "countdown": 10,
+        }
+        network_states = {}
 
+    # Build predicted counts
     predicted_counts = {
         lane: max(0, lane_counts.get(lane, 0) + ((idx % 3) - 1))
         for idx, lane in enumerate(LANE_IDS)
     }
+
+    # Build traffic state
     traffic_state = TrafficState(
         lane_counts=dict(lane_counts),
         signal_state=dict(signal_output["signal_state"]),
@@ -533,14 +643,27 @@ def run_pipeline(frame, session_state: Dict[str, Any], manual_emergency: bool = 
     )
     traffic_state.apply_to_session_state(session_state)
 
+    # Debug output
     if DEBUG:
+        emergency_status = "ACTIVE" if traffic_state.emergency_active else "inactive"
         print(
-            "[DEBUG] lane_counts=", traffic_state.lane_counts,
-            "| direction_counts=", traffic_state.direction_counts,
-            "| chosen_movement=", decision["chosen_movement"],
-            "| phase=", traffic_state.current_phase,
-            "| next=", traffic_state.next_phase,
-            "| emergency=", traffic_state.emergency_active,
+            f"[PIPELINE] lanes={traffic_state.lane_counts} | "
+            f"move={traffic_state.current_movement} | "
+            f"phase={traffic_state.current_phase} | "
+            f"countdown={signal_output['countdown']}s | "
+            f"emergency={emergency_status}"
+        )
+
+    # Handle case where result is None (detection failed)
+    if result is None:
+        from models.vehicle_detection import DetectionResult
+        import numpy as np
+        result = DetectionResult(
+            frame=frame,
+            vehicles=[],
+            vehicle_counts={},
+            total_count=0,
+            processing_time=0.0
         )
 
     return {

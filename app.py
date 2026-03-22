@@ -794,24 +794,87 @@ def process_frame(frame, manual_emergency=False):
     h, w = annotated.shape[:2]
     lane_width = w // 4
 
-    # Lane boundaries
+    # Draw AMBULANCE overlays for detected emergency vehicles
+    for ev in emergency_vehicles:
+        x1, y1, x2, y2 = ev.bbox
+        # Thick red bounding box for ambulance
+        cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 0, 255), 4)
+        # Inner glow effect
+        cv2.rectangle(annotated, (x1+2, y1+2), (x2-2, y2-2), (0, 0, 200), 2)
+
+        # Ambulance label with confidence
+        confidence = getattr(ev, 'ambulance_confidence', 0.5)
+        label = f"AMBULANCE {confidence:.0%}"
+        (label_w, label_h), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.8, 2)
+        cv2.rectangle(annotated, (x1, y1 - label_h - 14), (x1 + label_w + 14, y1), (0, 0, 255), -1)
+        cv2.putText(annotated, label, (x1 + 7, y1 - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+
+        # Flashing siren lights
+        flash = int(time.time() * 5) % 2
+        cv2.circle(annotated, (x2 - 18, y1 + 18), 12, (0, 0, 255) if flash else (100, 100, 255), -1)
+        cv2.circle(annotated, (x2 - 42, y1 + 18), 12, (255, 0, 0) if not flash else (255, 100, 100), -1)
+
+    # Lane boundaries with glow
     for i in range(1, 4):
         x = i * lane_width
-        cv2.line(annotated, (x, 0), (x, h), (80, 80, 80), 2)
+        cv2.line(annotated, (x, 0), (x, h), (60, 60, 60), 3)
+        cv2.line(annotated, (x, 0), (x, h), (100, 100, 100), 1)
 
-    # Lane counts and signal status
+    # Traffic light indicators (circles) at top of each lane
+    signal_y = 70 if emergency_active else 55
     for idx, lane in enumerate(st.session_state.lane_ids):
-        x0 = idx * lane_width + 10
+        x_center = idx * lane_width + lane_width // 2
+        state = signal_state[lane]
+
+        # Draw traffic light background
+        cv2.rectangle(annotated, (x_center - 25, signal_y - 25), (x_center + 25, signal_y + 25), (30, 30, 30), -1)
+        cv2.rectangle(annotated, (x_center - 25, signal_y - 25), (x_center + 25, signal_y + 25), (80, 80, 80), 2)
+
+        # Draw signal circle
+        if state == "GREEN":
+            cv2.circle(annotated, (x_center, signal_y), 18, (0, 255, 0), -1)
+            cv2.circle(annotated, (x_center, signal_y), 20, (0, 200, 0), 2)
+        elif state == "YELLOW":
+            cv2.circle(annotated, (x_center, signal_y), 18, (0, 255, 255), -1)
+            cv2.circle(annotated, (x_center, signal_y), 20, (0, 200, 200), 2)
+        else:
+            cv2.circle(annotated, (x_center, signal_y), 18, (0, 0, 255), -1)
+            cv2.circle(annotated, (x_center, signal_y), 20, (0, 0, 200), 2)
+
+    # Lane counts and signal info below traffic lights
+    for idx, lane in enumerate(st.session_state.lane_ids):
+        x0 = idx * lane_width + 8
+        text_y = signal_y + 45
+
+        # Lane label with count
+        cv2.putText(annotated, f"{lane}: {lane_counts[lane]}", (x0, text_y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+
+        # Signal state and time
         if signal_state[lane] == "GREEN":
             signal_color = (0, 255, 0)
         elif signal_state[lane] == "YELLOW":
             signal_color = (0, 255, 255)
         else:
             signal_color = (0, 0, 255)
-        cv2.putText(annotated, f"{lane}: {lane_counts[lane]}", (x0, 24),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
-        cv2.putText(annotated, f"{signal_state[lane]} {green_times[lane]}s", (x0, 48),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.52, signal_color, 2)
+        cv2.putText(annotated, f"{signal_state[lane]} {green_times[lane]}s", (x0, text_y + 20),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, signal_color, 2)
+
+    # Countdown timer display (prominent)
+    countdown = st.session_state.get('signal_countdown_s', 0)
+    phase = st.session_state.get('signal_phase_mode', 'GREEN')
+    if phase == "GREEN":
+        countdown_color = (0, 255, 0)
+    elif phase == "YELLOW":
+        countdown_color = (0, 255, 255)
+    else:
+        countdown_color = (0, 0, 255)
+
+    # Draw countdown in bottom right
+    countdown_text = f"{phase}: {countdown}s"
+    cv2.rectangle(annotated, (w - 150, h - 45), (w - 5, h - 5), (20, 20, 20), -1)
+    cv2.putText(annotated, countdown_text, (w - 145, h - 15),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.7, countdown_color, 2)
 
     # FPS overlay
     now = time.time()
@@ -825,18 +888,42 @@ def process_frame(frame, manual_emergency=False):
     cv2.putText(annotated, f"FPS: {fps:.1f}", (10, h - 14),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
 
-    # Emergency banner overlay
+    # Emergency banner overlay - BIG AND PROMINENT
     if emergency_active:
-        cv2.rectangle(annotated, (0, 0), (w, 36), (0, 0, 180), -1)
-        cv2.putText(
-            annotated,
-            "EMERGENCY DETECTED - ACTIVATING GREEN CORRIDOR",
-            (10, 24),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.62,
-            (255, 255, 255),
-            2
-        )
+        # Flashing red banner with gradient effect
+        flash = int(time.time() * 4) % 2
+        banner_color = (0, 0, 240) if flash else (0, 0, 180)
+
+        # Full-width banner
+        cv2.rectangle(annotated, (0, 0), (w, 55), banner_color, -1)
+
+        # White border
+        cv2.rectangle(annotated, (0, 0), (w, 55), (255, 255, 255), 2)
+
+        # Animated siren icons on both sides
+        siren_color1 = (0, 0, 255) if flash else (255, 100, 100)
+        siren_color2 = (255, 0, 0) if flash else (100, 100, 255)
+
+        # Left siren
+        cv2.circle(annotated, (25, 28), 16, (255, 255, 255), -1)
+        cv2.circle(annotated, (25, 28), 12, siren_color1, -1)
+
+        # Right siren
+        cv2.circle(annotated, (w - 25, 28), 16, (255, 255, 255), -1)
+        cv2.circle(annotated, (w - 25, 28), 12, siren_color2, -1)
+
+        # Main emergency text - centered and large
+        main_text = "EMERGENCY MODE ACTIVE - GREEN CORRIDOR"
+        (text_w, text_h), _ = cv2.getTextSize(main_text, cv2.FONT_HERSHEY_SIMPLEX, 0.85, 2)
+        text_x = (w - text_w) // 2
+        cv2.putText(annotated, main_text, (text_x, 38), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (255, 255, 255), 2)
+
+        # Sub info - ambulance confidence and lane
+        amb_conf = st.session_state.get("ambulance_confidence", 0)
+        emg_lane = st.session_state.get("emergency_lane", "")
+        if amb_conf or emg_lane:
+            info_text = f"[{emg_lane}] Confidence: {amb_conf:.0%}" if amb_conf else f"[{emg_lane}]"
+            cv2.putText(annotated, info_text, (55, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1)
 
     st.session_state.signal_state = signal_state
     st.session_state.green_times = green_times
@@ -863,7 +950,9 @@ def process_frame(frame, manual_emergency=False):
         'active_intersections': st.session_state.active_intersections,
         'density': st.session_state.detector.get_density_level(result.total_count),
         'processing_time_ms': result.processing_time * 1000,
-        'emergency_auto_detected': len(emergency_vehicles) > 0
+        'emergency_auto_detected': len(emergency_vehicles) > 0,
+        'ambulance_confidence': st.session_state.get('ambulance_confidence', 0.0),
+        'emergency_vehicle_count': len(emergency_vehicles),
     }
 
     if DEBUG:
