@@ -22,8 +22,14 @@ import av
 from streamlit_webrtc import webrtc_streamer, VideoProcessorBase, RTCConfiguration
 
 # Import custom modules
-from config import (CAMERA_FEEDS, DENSITY_THRESHOLDS, SIGNAL_TIMING, 
-                   DASHBOARD_REFRESH_RATE)
+from config import (
+    CAMERA_FEEDS,
+    DENSITY_THRESHOLDS,
+    SIGNAL_TIMING,
+    DASHBOARD_REFRESH_RATE,
+    PHASE_GROUPS as CFG_PHASE_GROUPS,
+    MOVEMENT_GROUPS as CFG_MOVEMENT_GROUPS,
+)
 from models.vehicle_detection import VehicleDetector, EmergencyVehicleDetector
 from models.traffic_forecasting import TrafficForecaster
 from models.incident_detection import IncidentDetector, LaneDetector, EmergencyVehicleTracker
@@ -33,6 +39,10 @@ from models.signal_coordination import (
 )
 from utils.data_handler import TrafficDataHandler, SignalOptimizer, generate_demo_data
 from utils.video_processor import create_test_frame
+from utils.traffic_helpers import calculate_lane_density as calculate_lane_density_helper
+from detection import DetectionService
+from decision import TrafficDecisionEngine
+from controller import TrafficController
 
 # RTC Configuration for WebRTC
 RTC_CONFIGURATION = RTCConfiguration(
@@ -484,6 +494,12 @@ def init_session_state():
         st.session_state.active_intersections = []
     if 'signal_command_log' not in st.session_state:
         st.session_state.signal_command_log = []
+    if 'detection_service' not in st.session_state:
+        st.session_state.detection_service = DetectionService(st.session_state.detector, st.session_state.emergency_detector)
+    if 'decision_engine' not in st.session_state:
+        st.session_state.decision_engine = TrafficDecisionEngine()
+    if 'traffic_controller' not in st.session_state:
+        st.session_state.traffic_controller = TrafficController(st.session_state.decision_engine)
 
 
 class VideoTransformer(VideoProcessorBase):
@@ -822,22 +838,16 @@ def render_dashboard():
 
 
 def calculate_lane_density(vehicles, frame_width, num_lanes=4):
-    """Calculate lane-wise vehicle counts using x-coordinate lane split."""
-    lane_counts = {f"Lane {idx + 1}": 0 for idx in range(num_lanes)}
-    if frame_width <= 0:
-        return lane_counts
-    lane_width = frame_width / num_lanes
-    for vehicle in vehicles:
-        x_center = vehicle.center[0]
-        lane_idx = min(num_lanes - 1, max(0, int(x_center / lane_width)))
-        lane_counts[f"Lane {lane_idx + 1}"] += 1
-    return lane_counts
+    """Compatibility wrapper for modular helper."""
+    return calculate_lane_density_helper(vehicles, frame_width, num_lanes=num_lanes)
 
 
 def detect_vehicles(frame):
     """Run vehicle and emergency vehicle detection."""
     try:
-        result = st.session_state.detector.detect(frame, draw_boxes=True)
+        payload = st.session_state.detection_service.detect_vehicles(frame)
+        result = payload["result"]
+        emergency_vehicles = payload["emergency_vehicles"]
     except Exception as exc:
         st.session_state.video_error_message = f"Model inference failed: {exc}"
         empty_result = type("FallbackResult", (), {})()
@@ -846,9 +856,7 @@ def detect_vehicles(frame):
         empty_result.vehicle_counts = {}
         empty_result.total_count = 0
         empty_result.processing_time = 0.0
-        return empty_result, []
-
-    emergency_vehicles = st.session_state.emergency_detector.detect(frame, result.vehicles)
+        emergency_vehicles = []
     return result, emergency_vehicles
 
 
@@ -865,15 +873,8 @@ LANE_TO_DIRECTION = {
     "Lane 4": "WEST",
 }
 
-PHASE_GROUPS = {
-    "NORTH_SOUTH": ["Lane 1", "Lane 3"],
-    "EAST_WEST": ["Lane 2", "Lane 4"],
-}
-
-MOVEMENT_GROUPS = {
-    "NS": ["Lane 1", "Lane 3"],
-    "EW": ["Lane 2", "Lane 4"],
-}
+PHASE_GROUPS = CFG_PHASE_GROUPS
+MOVEMENT_GROUPS = CFG_MOVEMENT_GROUPS
 
 
 def calculate_direction_density(lane_counts):
@@ -1057,55 +1058,10 @@ def _apply_intersection_phase_machine(intersection_id, lane_counts, force_locked
 
 
 def update_multi_intersection_state(base_lane_counts, emergency_vehicles, frame_width):
-    """Build realistic per-intersection states from one detected frame."""
-    intersections = list(st.session_state.network_nodes.keys())
-    base_total = sum(base_lane_counts.values())
-
-    # emergency route prediction
-    if emergency_vehicles:
-        tracked = max(emergency_vehicles, key=lambda v: v.area)
-        direction = estimate_emergency_direction(tracked.center[0], frame_width)
-        st.session_state.emergency_direction = direction
-        route = predict_emergency_route(st.session_state.current_intersection_id, direction)
-        st.session_state.emergency_route = route
-        st.session_state.active_intersections = route
-        st.session_state.current_intersection_id = route[0] if route else st.session_state.current_intersection_id
-    elif not st.session_state.emergency_active:
-        st.session_state.emergency_route = []
-        st.session_state.active_intersections = []
-        st.session_state.emergency_direction = None
-
-    per_intersection = {}
-    now = time.time()
-    # Tie offsets to estimated cycle time (green + yellow + red for NS/EW)
-    est_green = (st.session_state.signal_green_min_s + st.session_state.signal_green_max_s) / 2.0
-    wave_cycle = max(12.0, 2.0 * (est_green + st.session_state.signal_yellow_duration_s + st.session_state.signal_red_duration_s))
-    for idx, int_id in enumerate(intersections):
-        variation = ((idx + int(now)) % 3) - 1
-        lane_counts = {}
-        for lane_idx, lane in enumerate(st.session_state.lane_ids):
-            base = base_lane_counts.get(lane, 0)
-            lane_variation = ((lane_idx + idx + int(now * 2)) % 3) - 1
-            lane_counts[lane] = max(0, base + variation + lane_variation)
-        # scale lightly with intersection load profile
-        if base_total > 0:
-            multiplier = 0.9 + (idx * 0.08)
-            lane_counts = {k: max(0, int(v * multiplier)) for k, v in lane_counts.items()}
-
-        # green-wave offset influence in normal mode
-        force_locked = st.session_state.emergency_active and int_id in st.session_state.active_intersections
-        forced_red = st.session_state.emergency_active and int_id not in st.session_state.active_intersections
-        if not st.session_state.emergency_active:
-            offset = st.session_state.network_offsets.get(int_id, 0.0)
-            wave_factor = 1 if ((now + offset) % wave_cycle) < (wave_cycle / 2) else 0
-            lane_counts["Lane 1"] = lane_counts.get("Lane 1", 0) + wave_factor
-
-        per_intersection[int_id] = _apply_intersection_phase_machine(
-            int_id, lane_counts, force_locked=force_locked, forced_red=forced_red
-        )
-        st.session_state.intersection_lane_counts[int_id] = lane_counts
-
-    return per_intersection
+    """Compatibility wrapper for modular controller."""
+    return st.session_state.traffic_controller.update_multi_intersection_state(
+        base_lane_counts, emergency_vehicles or [], frame_width, st.session_state
+    )
 
 
 def handle_emergency(manual_trigger=False, emergency_vehicles=None, frame_width=0):
@@ -1113,191 +1069,29 @@ def handle_emergency(manual_trigger=False, emergency_vehicles=None, frame_width=
     Handle emergency state transitions.
     Manual trigger starts corridor mode. Auto trigger starts on ambulance-like detection.
     """
-    emergency_vehicles = emergency_vehicles or []
-    now = time.time()
-
-    if manual_trigger:
-        st.session_state.emergency_active = True
-        st.session_state.emergency_until = now + 16
-        st.session_state.emergency_reason = "manual"
-        if st.session_state.emergency_lane is None:
-            current_dir = st.session_state.signal_current_direction or "NORTH_SOUTH"
-            st.session_state.emergency_lane = PHASE_GROUPS[current_dir][0]
-        st.session_state.emergency_direction_locked = lane_to_phase_direction(st.session_state.emergency_lane)
-        st.session_state.emergency_movement_locked = lane_to_emergency_movement(st.session_state.emergency_lane)
-
-    if emergency_vehicles:
-        # Track the most prominent emergency vehicle
-        tracked_vehicle = max(emergency_vehicles, key=lambda v: v.area)
-        tracked_lane = _lane_from_center_x(tracked_vehicle.center[0], frame_width, num_lanes=4)
-        st.session_state.emergency_active = True
-        st.session_state.emergency_reason = "auto"
-        st.session_state.emergency_lane = tracked_lane
-        st.session_state.emergency_direction_locked = lane_to_phase_direction(tracked_lane)
-        st.session_state.emergency_movement_locked = lane_to_emergency_movement(tracked_lane)
-        st.session_state.emergency_last_seen_ts = now
-        st.session_state.emergency_until = max(st.session_state.emergency_until, now + 20)
-
-    # Emergency OFF condition: ambulance gone OR max duration reached
-    gone_timeout_s = 3.0
-    ambulance_gone = (
-        st.session_state.emergency_active
-        and st.session_state.emergency_reason == "auto"
-        and (now - st.session_state.emergency_last_seen_ts) > gone_timeout_s
+    return st.session_state.traffic_controller.handle_emergency(
+        st.session_state, manual_trigger=manual_trigger, emergency_vehicles=emergency_vehicles or [], frame_width=frame_width
     )
-    timed_out = st.session_state.emergency_active and now > st.session_state.emergency_until
-
-    if ambulance_gone or timed_out:
-        st.session_state.emergency_active = False
-        st.session_state.emergency_reason = ""
-        st.session_state.emergency_sequence_idx = 0
-        st.session_state.emergency_lane = None
-        st.session_state.emergency_direction_locked = None
-        st.session_state.emergency_movement_locked = None
-
-    return st.session_state.emergency_active
 
 
 def control_signals(lane_counts):
-    """Movement-phase control with pedestrian and emergency override."""
-    lane_ids = st.session_state.lane_ids
-    now = time.time()
-    min_hold_s = st.session_state.signal_green_min_s
-    max_hold_s = st.session_state.signal_green_max_s
-    yellow_s = 2.0
-    red_s = st.session_state.signal_red_duration_s
-
-    direction_counts = calculate_direction_density(lane_counts)
-    movement_counts = calculate_movement_counts(lane_counts)
-    wait_cycles = st.session_state.movement_wait_cycles
-    fairness_scores = {
-        mv: movement_counts[mv] + wait_cycles.get(mv, 0) * 2
-        for mv in MOVEMENT_GROUPS.keys()
-    }
-    ranked_moves = sorted(fairness_scores.keys(), key=lambda mv: fairness_scores[mv], reverse=True)
-    normal_target_movement = ranked_moves[0]
-
-    if st.session_state.emergency_active and st.session_state.emergency_movement_locked in MOVEMENT_GROUPS:
-        # Hard emergency preemption: immediate GREEN on locked movement, reset timers
-        desired_movement = st.session_state.emergency_movement_locked
-        st.session_state.pedestrian_active = False
-        entering_emergency = not st.session_state.prev_emergency_active
-        movement_changed = st.session_state.signal_current_movement != desired_movement
-        st.session_state.signal_current_movement = desired_movement
-        st.session_state.signal_target_movement = desired_movement
-        st.session_state.signal_current_direction = lane_to_phase_direction(MOVEMENT_GROUPS[desired_movement][0])
-        st.session_state.signal_phase_mode = "GREEN"
-        if entering_emergency or movement_changed or st.session_state.signal_phase_started_ts == 0:
-            st.session_state.signal_phase_started_ts = now
-        signal_state = {lane: "RED" for lane in lane_ids}
-        for lane in MOVEMENT_GROUPS[desired_movement]:
-            signal_state[lane] = "GREEN"
-        st.session_state.signal_countdown_s = max(
-            0, int(st.session_state.signal_green_max_s - (now - st.session_state.signal_phase_started_ts))
-        )
-        green_times = {lane: min(45, 8 + lane_counts.get(lane, 0) * 2) for lane in lane_ids}
-        active_lane = MOVEMENT_GROUPS[desired_movement][0]
-        active_direction = lane_to_phase_direction(active_lane)
-        st.session_state.prev_emergency_active = True
-        return signal_state, green_times, [desired_movement], active_lane, active_direction, direction_counts, movement_counts, desired_movement, "LOCKED_EMERGENCY"
-    else:
-        desired_movement = normal_target_movement
-
-    # Pedestrian phase trigger only on low traffic and no emergency
-    total_traffic = sum(lane_counts.values())
-    low_traffic_due = total_traffic <= 4
-    if (not st.session_state.emergency_active) and (not st.session_state.pedestrian_active) and low_traffic_due:
-        st.session_state.pedestrian_active = True
-        st.session_state.pedestrian_phase_started_ts = now
-        st.session_state.pedestrian_last_phase_ts = now
-
-    target_count = movement_counts.get(desired_movement, 0)
-    dynamic_hold_s = min(max_hold_s, max(min_hold_s, min_hold_s + (target_count * 0.8)))
-    st.session_state.signal_switch_interval_s = dynamic_hold_s
-
-    if st.session_state.signal_current_movement not in MOVEMENT_GROUPS:
-        st.session_state.signal_current_movement = desired_movement
-    if st.session_state.signal_target_movement not in MOVEMENT_GROUPS:
-        st.session_state.signal_target_movement = desired_movement
-    if st.session_state.signal_phase_started_ts == 0:
-        st.session_state.signal_phase_started_ts = now
-        st.session_state.signal_phase_mode = "GREEN"
-
-    phase = st.session_state.signal_phase_mode
-    phase_elapsed = now - st.session_state.signal_phase_started_ts
-    just_exited_emergency = st.session_state.prev_emergency_active and not st.session_state.emergency_active
-
-    if st.session_state.pedestrian_active:
-        ped_elapsed = now - st.session_state.pedestrian_phase_started_ts
-        signal_state = {lane: "RED" for lane in lane_ids}
-        st.session_state.signal_countdown_s = max(0, int(st.session_state.pedestrian_phase_duration_s - ped_elapsed))
-        if ped_elapsed >= st.session_state.pedestrian_phase_duration_s:
-            st.session_state.pedestrian_active = False
-            st.session_state.signal_phase_mode = "GREEN"
-            st.session_state.signal_phase_started_ts = now
-        green_times = {lane: 0 for lane in lane_ids}
-        st.session_state.prev_emergency_active = st.session_state.emergency_active
-        active_direction = lane_to_phase_direction(st.session_state.signal_current_movement and MOVEMENT_GROUPS[st.session_state.signal_current_movement][0])
-        return signal_state, green_times, ranked_moves, MOVEMENT_GROUPS[st.session_state.signal_current_movement][0], active_direction, direction_counts, movement_counts, st.session_state.signal_current_movement, "ALL_RED_PEDESTRIAN"
-
-    # Strict sequence: GREEN -> YELLOW -> RED -> NEXT GREEN
-    if phase == "GREEN":
-        if st.session_state.emergency_active:
-            if st.session_state.signal_current_movement != desired_movement:
-                st.session_state.signal_phase_mode = "YELLOW"
-                st.session_state.signal_target_movement = desired_movement
-                st.session_state.signal_phase_started_ts = now
-        else:
-            need_switch = st.session_state.signal_current_movement != desired_movement
-            if phase_elapsed >= dynamic_hold_s and need_switch:
-                st.session_state.signal_phase_mode = "YELLOW"
-                st.session_state.signal_target_movement = desired_movement
-                st.session_state.signal_phase_started_ts = now
-            elif phase_elapsed >= dynamic_hold_s and not need_switch:
-                st.session_state.signal_phase_started_ts = now
-            elif just_exited_emergency:
-                st.session_state.signal_phase_mode = "YELLOW"
-                st.session_state.signal_target_movement = desired_movement
-                st.session_state.signal_phase_started_ts = now
-
-    if st.session_state.signal_phase_mode == "YELLOW" and (now - st.session_state.signal_phase_started_ts) >= yellow_s:
-        st.session_state.signal_phase_mode = "RED"
-        st.session_state.signal_phase_started_ts = now
-
-    if st.session_state.signal_phase_mode == "RED" and (now - st.session_state.signal_phase_started_ts) >= red_s:
-        next_mv = st.session_state.signal_target_movement if st.session_state.signal_target_movement in MOVEMENT_GROUPS else desired_movement
-        st.session_state.signal_current_movement = next_mv
-        st.session_state.signal_current_direction = lane_to_phase_direction(MOVEMENT_GROUPS[next_mv][0])
-        st.session_state.signal_phase_mode = "GREEN"
-        st.session_state.signal_phase_started_ts = now
-        for mv in MOVEMENT_GROUPS.keys():
-            if mv == next_mv:
-                wait_cycles[mv] = 0
-            else:
-                wait_cycles[mv] = wait_cycles.get(mv, 0) + 1
-
-    current_mv = st.session_state.signal_current_movement
-    current_dir = lane_to_phase_direction(MOVEMENT_GROUPS[current_mv][0])
-    phase_mode = st.session_state.signal_phase_mode
-    signal_state = {lane: "RED" for lane in lane_ids}
-    for lane in MOVEMENT_GROUPS[current_mv]:
-        signal_state[lane] = "GREEN" if phase_mode == "GREEN" else ("YELLOW" if phase_mode == "YELLOW" else "RED")
-
-    if phase_mode == "GREEN":
-        countdown = max(0, int(dynamic_hold_s - (now - st.session_state.signal_phase_started_ts)))
-    elif phase_mode == "YELLOW":
-        countdown = max(0, int(yellow_s - (now - st.session_state.signal_phase_started_ts)))
-    else:
-        countdown = max(0, int(red_s - (now - st.session_state.signal_phase_started_ts)))
-    st.session_state.signal_countdown_s = countdown
-
-    green_times = {lane: min(45, 8 + lane_counts.get(lane, 0) * 2) for lane in lane_ids}
-    active_lane = MOVEMENT_GROUPS[current_mv][0]
-    st.session_state.last_green_lane = active_lane
-    st.session_state.prev_emergency_active = st.session_state.emergency_active
-    st.session_state.movement_wait_cycles = wait_cycles
-    next_phase = "YELLOW" if phase_mode == "GREEN" else ("RED" if phase_mode == "YELLOW" else "GREEN")
-    return signal_state, green_times, ranked_moves, active_lane, current_dir, direction_counts, movement_counts, current_mv, next_phase
+    """Compatibility wrapper for modular controller."""
+    out = st.session_state.traffic_controller.control_signals(lane_counts, st.session_state)
+    st.session_state.signal_state = out["signal_state"]
+    st.session_state.green_times = out["green_times"]
+    st.session_state.signal_phase_mode = out["signal_phase"]
+    st.session_state.signal_countdown_s = out["countdown"]
+    return (
+        out["signal_state"],
+        out["green_times"],
+        out["ranked"],
+        out["active_lane"],
+        out["active_direction"],
+        out["direction_counts"],
+        out["movement_counts"],
+        out["current_movement"],
+        out["next_phase"],
+    )
 
 
 def process_frame(frame, manual_emergency=False):

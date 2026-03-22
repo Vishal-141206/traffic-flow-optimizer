@@ -68,6 +68,31 @@ RESIZE_HEIGHT = 480
 # Dashboard refresh rate (seconds)
 DASHBOARD_REFRESH_RATE = 2
 
+# -------- Modular traffic-control constants --------
+LANE_IDS = ["Lane 1", "Lane 2", "Lane 3", "Lane 4"]
+
+PHASE_GROUPS = {
+    "NORTH_SOUTH": ["Lane 1", "Lane 3"],
+    "EAST_WEST": ["Lane 2", "Lane 4"],
+}
+
+MOVEMENT_GROUPS = {
+    "NS": ["Lane 1", "Lane 3"],
+    "EW": ["Lane 2", "Lane 4"],
+}
+
+SIGNAL_GREEN_MIN_S = float(os.getenv("SIGNAL_GREEN_MIN_S", "5.0"))
+SIGNAL_GREEN_MAX_S = float(os.getenv("SIGNAL_GREEN_MAX_S", "25.0"))
+SIGNAL_YELLOW_S = float(os.getenv("SIGNAL_YELLOW_S", "2.0"))
+SIGNAL_RED_S = float(os.getenv("SIGNAL_RED_S", "1.0"))
+
+PEDESTRIAN_DURATION_S = float(os.getenv("PEDESTRIAN_DURATION_S", "5.0"))
+PEDESTRIAN_LOW_TRAFFIC_THRESHOLD = int(os.getenv("PEDESTRIAN_LOW_TRAFFIC_THRESHOLD", "4"))
+
+EMERGENCY_MANUAL_DURATION_S = float(os.getenv("EMERGENCY_MANUAL_DURATION_S", "16.0"))
+EMERGENCY_AUTO_HOLD_S = float(os.getenv("EMERGENCY_AUTO_HOLD_S", "20.0"))
+EMERGENCY_GONE_TIMEOUT_S = float(os.getenv("EMERGENCY_GONE_TIMEOUT_S", "3.0"))
+
 # Camera feeds (example URLs - replace with actual CCTV feeds)
 CAMERA_FEEDS = {
     "intersection_1": {

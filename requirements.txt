@@ -26,3 +26,7 @@ Pillow>=10.0.0              # Image processing
 python-dotenv>=1.0.0        # Environment variables
 requests>=2.31.0            # HTTP requests for camera feeds
 av>=10.0.0                  # Audio/Video processing
+
+# Optional local API backend
+fastapi>=0.115.0
+uvicorn>=0.30.0
