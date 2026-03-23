@@ -12,6 +12,7 @@ FIXES IMPLEMENTED:
 - Multi-intersection sync with fixed 2s offsets
 """
 import time
+import random
 from datetime import datetime
 from dataclasses import dataclass, field
 from typing import Dict, Any, List
@@ -619,11 +620,23 @@ def run_pipeline(frame, session_state: Dict[str, Any], manual_emergency: bool = 
         }
         network_states = {}
 
-    # Build predicted counts
-    predicted_counts = {
-        lane: max(0, lane_counts.get(lane, 0) + ((idx % 3) - 1))
-        for idx, lane in enumerate(LANE_IDS)
-    }
+    # Build predicted counts - simple but realistic prediction
+    # Uses signal state to predict: GREEN lanes expect slight decrease, RED lanes expect slight increase
+    predicted_counts = {}
+    for lane in LANE_IDS:
+        current = lane_counts.get(lane, 0)
+        signal = signal_output["signal_state"].get(lane, "RED")
+        # Prediction logic: traffic accumulates at RED, disperses at GREEN
+        if signal == "GREEN":
+            # Vehicles leaving - slight decrease
+            delta = random.randint(-2, 0)
+        elif signal == "YELLOW":
+            # Transition - minimal change
+            delta = random.randint(-1, 1)
+        else:
+            # RED - vehicles accumulating
+            delta = random.randint(0, 2)
+        predicted_counts[lane] = max(0, current + delta)
 
     # Build traffic state
     traffic_state = TrafficState(

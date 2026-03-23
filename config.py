@@ -45,11 +45,11 @@ AMBULANCE_WHITE_RATIO_MIN = float(os.getenv("AMBULANCE_WHITE_RATIO_MIN", "0.25")
 AMBULANCE_RED_RATIO_MIN = float(os.getenv("AMBULANCE_RED_RATIO_MIN", "0.03"))      # Min red coverage
 AMBULANCE_CROSS_RATIO_MIN = float(os.getenv("AMBULANCE_CROSS_RATIO_MIN", "0.15"))  # Red cross pattern score
 
-# Shape constraints
-AMBULANCE_MIN_AREA = int(os.getenv("AMBULANCE_MIN_AREA", "3000"))  # Minimum bbox area in pixels
+# Shape constraints - RELAXED for better detection
+AMBULANCE_MIN_AREA = int(os.getenv("AMBULANCE_MIN_AREA", "2500"))  # Minimum bbox area in pixels
 AMBULANCE_ASPECT_RATIO_RANGE = (
-    float(os.getenv("AMBULANCE_ASPECT_RATIO_MIN", "1.2")),
-    float(os.getenv("AMBULANCE_ASPECT_RATIO_MAX", "4.0"))
+    float(os.getenv("AMBULANCE_ASPECT_RATIO_MIN", "0.8")),  # More square vehicles allowed
+    float(os.getenv("AMBULANCE_ASPECT_RATIO_MAX", "4.5"))   # Wider range
 )
 
 # Flashing light detection

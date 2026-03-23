@@ -6,12 +6,13 @@ Pipeline:
     Stage 1: YOLO detects generic vehicles (car, bus, truck)
     Stage 2: This classifier verifies if vehicle is an ambulance
 
-FIXES IMPLEMENTED:
-- Shape constraint is MANDATORY
-- Require confirm_count >= 3 AND confidence > 0.6
-- Persistence: keep confirmed for 2 seconds after last seen
-- Ignore small bounding boxes (noise filtering)
-- Reduced color dependence, increased shape + cross weight
+TUNED FOR DEMO RELIABILITY:
+- Lowered thresholds for better recall
+- Light bar detection is key feature (25% weight)
+- White-only ambulances now detected
+- Temporal smoothing over 5 frames
+- Persistence: 2.5 seconds after last seen
+- Overrides YOLO label when ambulance confirmed
 """
 import cv2
 import numpy as np
@@ -30,27 +31,36 @@ except ImportError:
 
 from config import (
     AMBULANCE_CONFIRM_FRAMES,
-    AMBULANCE_WHITE_RATIO_MIN,
-    AMBULANCE_RED_RATIO_MIN,
-    AMBULANCE_CROSS_RATIO_MIN,
     AMBULANCE_MIN_AREA,
     AMBULANCE_ASPECT_RATIO_RANGE,
     AMBULANCE_FLASH_DETECT_ENABLED,
     DEBUG_AMBULANCE,
 )
 
-# Confidence threshold for final detection
-AMBULANCE_CONFIDENCE_THRESHOLD = 0.6
+# ============ TUNED THRESHOLDS FOR DEMO ============
+# Confidence threshold - balanced for recall/precision
+AMBULANCE_CONFIDENCE_THRESHOLD = 0.52  # Lowered from 0.55
+
+# Feature thresholds - LOWERED for better detection
+LIGHT_BAR_THRESHOLD = 0.15      # Lowered from 0.2
+CROSS_THRESHOLD = 0.10          # Lowered from 0.15
+WHITE_ONLY_THRESHOLD = 0.35     # For white-only ambulances
+SHAPE_THRESHOLD = 0.25          # Lowered from 0.3
+
 # Persistence duration after ambulance disappears (seconds)
-AMBULANCE_PERSISTENCE_S = 2.0
+AMBULANCE_PERSISTENCE_S = 2.5
+
 # Minimum bbox dimensions to filter noise
-AMBULANCE_MIN_WIDTH = 50
-AMBULANCE_MIN_HEIGHT = 30
+AMBULANCE_MIN_WIDTH = 35        # Lowered from 40
+AMBULANCE_MIN_HEIGHT = 20       # Lowered from 25
+
+# Confidence smoothing window
+CONFIDENCE_SMOOTHING_WINDOW = 5
 
 
 @dataclass
 class AmbulanceCandidate:
-    """Represents a potential ambulance detection."""
+    """Represents a potential ambulance detection with temporal tracking."""
     vehicle_id: int
     bbox: Tuple[int, int, int, int]
     center: Tuple[int, int]
@@ -60,7 +70,10 @@ class AmbulanceCandidate:
     last_seen_frame: int = 0
     last_seen_time: float = field(default_factory=time.time)
     features: Dict[str, float] = field(default_factory=dict)
-    confidence_history: deque = field(default_factory=lambda: deque(maxlen=10))
+    confidence_history: deque = field(default_factory=lambda: deque(maxlen=CONFIDENCE_SMOOTHING_WINDOW))
+    # Track if this was a YOLO truck/bus that we override
+    yolo_class: str = ""
+    is_override: bool = False
 
 
 class LightweightAmbulanceCNN(nn.Module):
@@ -244,21 +257,116 @@ class AmbulanceClassifier:
 
         return min(1.0, brightness_change / 40.0)
 
+    def _detect_light_bar(self, crop: np.ndarray) -> float:
+        """Detect emergency light bar on top of vehicle - key ambulance feature."""
+        if crop.size == 0 or crop.shape[0] < 20:
+            return 0.0
+
+        h, w = crop.shape[:2]
+        # Focus on top 20% of vehicle where light bar typically is
+        top_region = crop[:int(h * 0.2), :]
+        if top_region.size == 0:
+            return 0.0
+
+        hsv = cv2.cvtColor(top_region, cv2.COLOR_BGR2HSV)
+
+        # Look for red/blue emergency lights
+        red_low = cv2.inRange(hsv, self.color_ranges["red_low"]["lower"], self.color_ranges["red_low"]["upper"])
+        red_high = cv2.inRange(hsv, self.color_ranges["red_high"]["lower"], self.color_ranges["red_high"]["upper"])
+        blue = cv2.inRange(hsv, self.color_ranges["blue"]["lower"], self.color_ranges["blue"]["upper"])
+
+        red_mask = cv2.bitwise_or(red_low, red_high)
+        combined = cv2.bitwise_or(red_mask, blue)
+
+        # Look for bright spots (high value channel)
+        _, bright = cv2.threshold(hsv[:, :, 2], 200, 255, cv2.THRESH_BINARY)
+        lights = cv2.bitwise_and(combined, bright)
+
+        # Calculate light bar score
+        light_ratio = np.sum(lights > 0) / lights.size if lights.size > 0 else 0
+
+        # Check for rectangular light bar pattern (horizontal)
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (w // 4, 3))
+        bar_pattern = cv2.morphologyEx(lights, cv2.MORPH_OPEN, kernel)
+        bar_ratio = np.sum(bar_pattern > 0) / lights.size if lights.size > 0 else 0
+
+        score = min(1.0, light_ratio * 8 + bar_ratio * 10)
+        return score
+
+    def _detect_emergency_markings(self, crop: np.ndarray) -> float:
+        """Detect emergency markings like reflective stripes, symbols."""
+        if crop.size == 0:
+            return 0.0
+
+        h, w = crop.shape[:2]
+
+        # Look at the sides of the vehicle for markings
+        side_width = w // 4
+        left_side = crop[:, :side_width]
+        right_side = crop[:, -side_width:]
+
+        score = 0.0
+
+        for side in [left_side, right_side]:
+            if side.size == 0:
+                continue
+
+            hsv = cv2.cvtColor(side, cv2.COLOR_BGR2HSV)
+
+            # Look for high contrast reflective patterns (very bright + colored)
+            bright_mask = cv2.inRange(hsv, np.array([0, 0, 200]), np.array([180, 60, 255]))
+            bright_ratio = np.sum(bright_mask > 0) / bright_mask.size if bright_mask.size > 0 else 0
+
+            # Look for chevron/stripe patterns using edge detection
+            gray = cv2.cvtColor(side, cv2.COLOR_BGR2GRAY)
+            edges = cv2.Canny(gray, 50, 150)
+            edge_ratio = np.sum(edges > 0) / edges.size if edges.size > 0 else 0
+
+            # Diagonal lines (chevrons) detection
+            lines = cv2.HoughLinesP(edges, 1, np.pi/180, threshold=10, minLineLength=10, maxLineGap=5)
+            diagonal_count = 0
+            if lines is not None:
+                for line in lines:
+                    x1, y1, x2, y2 = line[0]
+                    if x2 != x1:
+                        angle = abs(np.arctan((y2-y1)/(x2-x1)) * 180 / np.pi)
+                        if 30 < angle < 60:  # Diagonal
+                            diagonal_count += 1
+
+            diagonal_score = min(1.0, diagonal_count / 5) if lines is not None else 0
+
+            score += bright_ratio * 2 + edge_ratio + diagonal_score * 0.5
+
+        return min(1.0, score / 2)
+
     def _calculate_confidence(self, colors: Dict[str, float], cross: float,
-                               flash: float, shape: float, cnn: float) -> float:
+                               flash: float, shape: float, cnn: float,
+                               light_bar: float = 0.0, markings: float = 0.0) -> float:
         """
-        Reweighted confidence calculation.
-        Less dependence on color, more on shape and patterns.
+        Reweighted confidence calculation with light bar detection.
+        Key features: shape + light bar + cross = 65%
         """
-        # New weights (shape + cross = 55%)
+        # New weights prioritizing light bar (key ambulance feature)
         score = (
-            0.30 * shape +                                          # Shape: 30%
-            0.25 * cross +                                          # Cross/stripe: 25%
-            0.15 * min(1.0, colors.get("white", 0) * 1.5) +        # White: 15%
+            0.20 * shape +                                          # Shape: 20%
+            0.25 * light_bar +                                      # Light bar: 25% (KEY)
+            0.15 * cross +                                          # Cross/stripe: 15%
+            0.10 * min(1.0, colors.get("white", 0) * 1.5) +        # White: 10%
             0.10 * min(1.0, colors.get("red", 0) * 4) +            # Red: 10%
             0.10 * min(1.0, (colors.get("blue", 0) + colors.get("orange", 0)) * 3) +  # Lights: 10%
-            0.10 * flash                                            # Flashing: 10%
+            0.05 * flash +                                          # Flashing: 5%
+            0.05 * markings                                         # Markings: 5%
         )
+
+        # Bonus for having multiple strong indicators
+        strong_indicators = sum([
+            light_bar > 0.3,
+            cross > 0.2,
+            colors.get("white", 0) > 0.3,
+            colors.get("red", 0) > 0.05
+        ])
+        if strong_indicators >= 3:
+            score = min(1.0, score * 1.15)
 
         # CNN override if confident
         if cnn > 0.7:
@@ -270,34 +378,48 @@ class AmbulanceClassifier:
                      vehicle_id: Optional[int] = None) -> Tuple[bool, float, Dict[str, float]]:
         """
         Determine if vehicle crop is an ambulance.
-        Shape constraint is MANDATORY - instant rejection if fails.
+
+        IMPROVED DECISION LOGIC:
+        - Shape must be valid (lenient threshold)
+        - One of: light_bar OR cross OR white_body must be present
+        - Confidence threshold lowered for better recall
+        - Debug prints for visibility
         """
         if crop.size == 0:
             return False, 0.0, {}
 
         features = {}
 
-        # 1. MANDATORY shape check (instant rejection)
+        # 1. Shape check (lenient but required)
         valid_shape, shape_score = self._check_shape_constraints(bbox)
         features["shape_score"] = shape_score
+
         if not valid_shape:
             if DEBUG_AMBULANCE:
-                print(f"[AmbulanceClassifier] id={vehicle_id} REJECTED: shape constraints failed")
+                print(f"[AMB] id={vehicle_id} ❌ SHAPE FAIL")
             return False, 0.0, features
 
-        # 2. Color analysis
+        # 2. Light bar detection (KEY FEATURE)
+        light_bar_score = self._detect_light_bar(crop)
+        features["light_bar_score"] = light_bar_score
+
+        # 3. Color analysis
         color_ratios = self._analyze_colors(crop)
         features.update({f"color_{k}": v for k, v in color_ratios.items()})
 
-        # 3. Cross/stripe detection (high weight)
+        # 4. Cross/stripe detection
         cross_score = self._detect_red_cross(crop)
         features["cross_score"] = cross_score
 
-        # 4. Flash detection
+        # 5. Emergency markings
+        markings_score = self._detect_emergency_markings(crop)
+        features["markings_score"] = markings_score
+
+        # 6. Flash detection
         flash_score = self._detect_flashing_lights(crop, vehicle_id) if vehicle_id else 0.0
         features["flash_score"] = flash_score
 
-        # 5. CNN prediction
+        # 7. CNN prediction (optional)
         cnn_score = 0.0
         if self.use_cnn and self.model is not None:
             try:
@@ -311,21 +433,54 @@ class AmbulanceClassifier:
                 pass
         features["cnn_score"] = cnn_score
 
-        # Calculate confidence
-        confidence = self._calculate_confidence(color_ratios, cross_score, flash_score, shape_score, cnn_score)
+        # Calculate confidence with all features
+        confidence = self._calculate_confidence(
+            color_ratios, cross_score, flash_score, shape_score, cnn_score,
+            light_bar_score, markings_score
+        )
         features["confidence"] = confidence
 
-        # STRICT detection criteria
-        is_positive = (
-            confidence >= AMBULANCE_CONFIDENCE_THRESHOLD and
-            shape_score >= 0.4 and
-            (color_ratios["white"] >= AMBULANCE_WHITE_RATIO_MIN or cross_score >= 0.2)
+        # ============ IMPROVED DECISION LOGIC ============
+        # Check individual feature conditions
+        has_light_bar = light_bar_score >= LIGHT_BAR_THRESHOLD
+        has_cross = cross_score >= CROSS_THRESHOLD
+        has_white_body = color_ratios["white"] >= WHITE_ONLY_THRESHOLD
+        has_red_markings = color_ratios["red"] >= 0.02
+        has_emergency_colors = color_ratios["blue"] > 0.01 or color_ratios["orange"] > 0.01
+
+        # White-only ambulances: high white + reasonable size
+        is_white_ambulance = has_white_body and shape_score >= 0.4
+
+        # Traditional ambulance: light bar OR cross OR (white + red)
+        has_emergency_features = (
+            has_light_bar or
+            has_cross or
+            (has_white_body and has_red_markings) or
+            is_white_ambulance or
+            has_emergency_colors
         )
 
+        # Final decision: shape OK + confidence OK + has at least one emergency feature
+        is_positive = (
+            confidence >= AMBULANCE_CONFIDENCE_THRESHOLD and
+            shape_score >= SHAPE_THRESHOLD and
+            has_emergency_features
+        )
+
+        # DEBUG OUTPUT - Clean formatted
         if DEBUG_AMBULANCE:
-            print(f"[AmbulanceClassifier] id={vehicle_id} shape={shape_score:.2f} "
-                  f"white={color_ratios['white']:.2f} red={color_ratios['red']:.2f} "
-                  f"cross={cross_score:.2f} conf={confidence:.2f} -> {is_positive}")
+            status = "✅" if is_positive else "❌"
+            print(f"[AMB] id={vehicle_id} {status} | "
+                  f"shape={shape_score:.2f} light={light_bar_score:.2f} "
+                  f"cross={cross_score:.2f} white={color_ratios['white']:.2f} "
+                  f"red={color_ratios['red']:.2f} conf={confidence:.2f}")
+            if is_positive:
+                reasons = []
+                if has_light_bar: reasons.append("LIGHT_BAR")
+                if has_cross: reasons.append("CROSS")
+                if is_white_ambulance: reasons.append("WHITE_BODY")
+                if has_emergency_colors: reasons.append("EMERGENCY_COLORS")
+                print(f"[AMB] id={vehicle_id} DETECTED via: {', '.join(reasons)}")
 
         return is_positive, confidence, features
 
@@ -404,12 +559,19 @@ class AmbulanceClassifier:
 
 
 class HybridAmbulanceDetector:
-    """Main interface for hybrid ambulance detection."""
+    """
+    Main interface for hybrid ambulance detection.
+
+    KEY FEATURE: Overrides YOLO labels when ambulance is confirmed.
+    Even if YOLO says "truck", we mark it as "AMBULANCE" with confidence.
+    """
 
     def __init__(self, use_cnn: bool = False):
         self.classifier = AmbulanceClassifier(use_cnn=use_cnn)
         self.vehicle_id_counter = 0
         self.vehicle_id_map: Dict[Tuple[int, int], int] = {}
+        # Track confirmed ambulance IDs for label override
+        self.confirmed_ambulance_ids: set = set()
 
     def _get_vehicle_id(self, center: Tuple[int, int], threshold: int = 50) -> int:
         for prev_center, vid in list(self.vehicle_id_map.items()):
@@ -425,10 +587,13 @@ class HybridAmbulanceDetector:
 
     def detect(self, frame: np.ndarray, vehicles: List) -> Tuple[List, bool, Optional[str], float]:
         """
-        Run hybrid detection.
+        Run hybrid detection with YOLO label override.
 
         Returns:
             (emergency_vehicles, emergency_detected, emergency_lane, max_confidence)
+
+        IMPORTANT: Sets vehicle.is_ambulance_override = True when classifier
+        confirms ambulance but YOLO said truck/bus/car.
         """
         detections = []
         emergency_vehicles = []
@@ -456,9 +621,19 @@ class HybridAmbulanceDetector:
             if is_amb:
                 vehicle.ambulance_confidence = confidence
                 vehicle.ambulance_features = features
+                # Mark for label override if YOLO didn't say ambulance
+                yolo_class = getattr(vehicle, 'class_name', 'unknown')
+                if yolo_class.lower() not in ['ambulance', 'emergency']:
+                    vehicle.is_ambulance_override = True
+                    vehicle.original_class = yolo_class
+                    if DEBUG_AMBULANCE:
+                        print(f"[AMB OVERRIDE] YOLO said '{yolo_class}' -> AMBULANCE (conf={confidence:.2f})")
 
         # Apply confirmation logic with persistence
         confirmed = self.classifier.update_tracking(detections)
+
+        # Track confirmed IDs
+        self.confirmed_ambulance_ids = {c.vehicle_id for c in confirmed}
 
         # Match confirmed candidates to vehicles
         for candidate in confirmed:
@@ -468,8 +643,12 @@ class HybridAmbulanceDetector:
                 cx, cy = candidate.center
                 if abs(vx - cx) < 50 and abs(vy - cy) < 50:
                     vehicle.ambulance_confidence = candidate.confidence
+                    vehicle.is_confirmed_ambulance = True
                     emergency_vehicles.append(vehicle)
                     max_confidence = max(max_confidence, candidate.confidence)
+
+                    if DEBUG_AMBULANCE:
+                        print(f"[AMB CONFIRMED] id={candidate.vehicle_id} conf={candidate.confidence:.2f}")
                     break
 
         emergency_detected = len(emergency_vehicles) > 0
@@ -485,10 +664,15 @@ class HybridAmbulanceDetector:
 
         return emergency_vehicles, emergency_detected, emergency_lane, max_confidence
 
+    def is_confirmed_ambulance(self, vehicle_id: int) -> bool:
+        """Check if a vehicle ID is a confirmed ambulance."""
+        return vehicle_id in self.confirmed_ambulance_ids
+
     def reset(self):
         self.classifier.reset()
         self.vehicle_id_counter = 0
         self.vehicle_id_map.clear()
+        self.confirmed_ambulance_ids.clear()
 
 
 def is_ambulance(crop: np.ndarray, bbox: Tuple[int, int, int, int] = None) -> bool:

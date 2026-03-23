@@ -49,8 +49,8 @@ pio.templates.default = "plotly_dark"
 
 # Page configuration
 st.set_page_config(
-    page_title="Traffic Flow Optimizer",
-    page_icon="TFO",
+    page_title="VisionFlow - AI Traffic Optimizer",
+    page_icon="🚦",
     layout="wide",
     initial_sidebar_state="expanded"
 )
@@ -313,10 +313,20 @@ st.markdown("""
     .stSpinner > div {
         color: #e2e8f0 !important;
     }
-    
+
     /* Plotly charts - dark background */
     .js-plotly-plot .plotly {
         background-color: #1e293b !important;
+    }
+
+    /* Emergency pulse animation */
+    @keyframes pulse {
+        0%, 100% { opacity: 1; transform: scale(1); }
+        50% { opacity: 0.8; transform: scale(1.02); }
+    }
+    @keyframes flash-border {
+        0%, 100% { border-color: #dc2626; }
+        50% { border-color: #fca5a5; }
     }
 </style>
 """, unsafe_allow_html=True)
@@ -463,10 +473,10 @@ def render_sidebar():
         st.markdown("""
         <div style="padding: 1rem 0 1.5rem 0; text-align: center;">
             <div style="font-size: 2rem; font-weight: 800; color: #f1f5f9; letter-spacing: -0.05em;">
-                TFO
+                VisionFlow
             </div>
-            <div style="font-size: 0.65rem; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.15em; margin-top: 0.25rem;">
-                Traffic Flow Optimizer
+            <div style="font-size: 0.6rem; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.1em; margin-top: 0.25rem;">
+                AI Traffic Optimizer
             </div>
         </div>
         """, unsafe_allow_html=True)
@@ -508,8 +518,8 @@ def render_sidebar():
 
 def render_dashboard():
     """Main dashboard view"""
-    st.markdown('<h1 class="main-header">Traffic Flow Dashboard</h1>', unsafe_allow_html=True)
-    st.markdown('<p class="sub-header">Real-time traffic monitoring and analysis powered by AI</p>', unsafe_allow_html=True)
+    st.markdown('<h1 class="main-header">VisionFlow Dashboard</h1>', unsafe_allow_html=True)
+    st.markdown('<p class="sub-header">Real-time traffic monitoring and AI-powered analysis</p>', unsafe_allow_html=True)
     
     # Check for data
     if len(st.session_state.data_handler.traffic_data) == 0:
@@ -794,20 +804,71 @@ def process_frame(frame, manual_emergency=False):
     h, w = annotated.shape[:2]
     lane_width = w // 4
 
+    # Lane direction mappings (for 4-way intersection view)
+    lane_directions = {
+        "Lane 1": ("N", "NORTH"),   # North-bound
+        "Lane 2": ("E", "EAST"),    # East-bound
+        "Lane 3": ("S", "SOUTH"),   # South-bound
+        "Lane 4": ("W", "WEST"),    # West-bound
+    }
+
+    # Draw direction arrows at bottom of each lane
+    for idx, lane in enumerate(st.session_state.lane_ids):
+        x_center = idx * lane_width + lane_width // 2
+        direction_short, direction_full = lane_directions.get(lane, ("?", "UNKNOWN"))
+
+        # Draw direction indicator at bottom of frame
+        arrow_y = h - 60
+
+        # Background circle for direction
+        cv2.circle(annotated, (x_center, arrow_y), 22, (40, 40, 40), -1)
+        cv2.circle(annotated, (x_center, arrow_y), 22, (100, 100, 100), 2)
+
+        # Direction letter
+        (text_w, text_h), _ = cv2.getTextSize(direction_short, cv2.FONT_HERSHEY_SIMPLEX, 0.8, 2)
+        cv2.putText(annotated, direction_short,
+                    (x_center - text_w // 2, arrow_y + text_h // 2),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+
+        # Draw arrow based on direction
+        arrow_len = 15
+        if direction_short == "N":
+            cv2.arrowedLine(annotated, (x_center, arrow_y + arrow_len),
+                           (x_center, arrow_y - arrow_len), (0, 255, 255), 2, tipLength=0.4)
+        elif direction_short == "S":
+            cv2.arrowedLine(annotated, (x_center, arrow_y - arrow_len),
+                           (x_center, arrow_y + arrow_len), (0, 255, 255), 2, tipLength=0.4)
+        elif direction_short == "E":
+            cv2.arrowedLine(annotated, (x_center - arrow_len, arrow_y),
+                           (x_center + arrow_len, arrow_y), (0, 255, 255), 2, tipLength=0.4)
+        elif direction_short == "W":
+            cv2.arrowedLine(annotated, (x_center + arrow_len, arrow_y),
+                           (x_center - arrow_len, arrow_y), (0, 255, 255), 2, tipLength=0.4)
+
     # Draw AMBULANCE overlays for detected emergency vehicles
+    # This OVERRIDES YOLO labels - even if YOLO said "truck", we show "AMBULANCE"
     for ev in emergency_vehicles:
         x1, y1, x2, y2 = ev.bbox
+        confidence = getattr(ev, 'ambulance_confidence', 0.5)
+        is_override = getattr(ev, 'is_ambulance_override', False)
+        original_class = getattr(ev, 'original_class', '')
+
         # Thick red bounding box for ambulance
         cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 0, 255), 4)
         # Inner glow effect
         cv2.rectangle(annotated, (x1+2, y1+2), (x2-2, y2-2), (0, 0, 200), 2)
 
-        # Ambulance label with confidence
-        confidence = getattr(ev, 'ambulance_confidence', 0.5)
+        # Ambulance label with confidence - PROMINENT
         label = f"AMBULANCE {confidence:.0%}"
         (label_w, label_h), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.8, 2)
         cv2.rectangle(annotated, (x1, y1 - label_h - 14), (x1 + label_w + 14, y1), (0, 0, 255), -1)
         cv2.putText(annotated, label, (x1 + 7, y1 - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+
+        # Show override indicator if YOLO said something else
+        if is_override and original_class:
+            override_text = f"(was: {original_class})"
+            cv2.putText(annotated, override_text, (x1, y2 + 18),
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 200, 100), 1)
 
         # Flashing siren lights
         flash = int(time.time() * 5) % 2
@@ -1037,6 +1098,7 @@ def step_video_frame(manual_emergency=False):
     """
     Process one logical playback step.
     Uses deterministic seeking to avoid long blocking loops in Streamlit.
+    Supports video looping for continuous demo playback.
     """
     video_path = st.session_state.get("video_temp_path")
     if not video_path or not os.path.exists(video_path):
@@ -1063,9 +1125,19 @@ def step_video_frame(manual_emergency=False):
     for _ in range(effective_frame_skip):
         ret, candidate = cap.read()
         if not ret or candidate is None:
-            st.session_state.video_playing = False
-            st.session_state.video_frame_idx = st.session_state.video_total_frames
-            return False
+            # Video ended - check if loop is enabled
+            if st.session_state.get("video_loop_enabled", True):
+                # Reset to beginning
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                st.session_state.video_frame_idx = 0
+                ret, candidate = cap.read()
+                if not ret or candidate is None:
+                    st.session_state.video_playing = False
+                    return False
+            else:
+                st.session_state.video_playing = False
+                st.session_state.video_frame_idx = st.session_state.video_total_frames
+                return False
         frame = candidate
         st.session_state.video_frame_idx += 1
 
@@ -1087,11 +1159,34 @@ def step_video_frame(manual_emergency=False):
 
 def render_live_detection():
     """Live demo-focused detection view with 3-section layout."""
-    st.markdown('<h1 class="main-header">Live Traffic Command Center</h1>', unsafe_allow_html=True)
-    st.markdown(
-        '<p class="sub-header">Real-time AI detection, adaptive signaling, and emergency green corridor control</p>',
-        unsafe_allow_html=True
-    )
+    # Top header with system status indicator
+    header_col1, header_col2 = st.columns([4, 1])
+    with header_col1:
+        st.markdown('<h1 class="main-header">VisionFlow Command Center</h1>', unsafe_allow_html=True)
+        st.markdown(
+            '<p class="sub-header">AI-Powered Traffic Flow Optimization & Emergency Response System</p>',
+            unsafe_allow_html=True
+        )
+    with header_col2:
+        # Real-time system status
+        if st.session_state.get('emergency_active', False):
+            st.markdown('''
+            <div style="background: linear-gradient(135deg, #dc2626 0%, #991b1b 100%);
+                padding: 0.75rem; border-radius: 0.5rem; text-align: center; animation: pulse 1s infinite;">
+                <div style="font-size: 1.5rem;">🚨</div>
+                <div style="color: white; font-weight: 700; font-size: 0.9rem;">EMERGENCY</div>
+            </div>
+            ''', unsafe_allow_html=True)
+        else:
+            st.markdown('''
+            <div style="background: linear-gradient(135deg, #059669 0%, #047857 100%);
+                padding: 0.75rem; border-radius: 0.5rem; text-align: center;">
+                <div style="font-size: 1.5rem;">✅</div>
+                <div style="color: white; font-weight: 700; font-size: 0.9rem;">NORMAL</div>
+            </div>
+            ''', unsafe_allow_html=True)
+
+    st.divider()
 
     if 'current_stats' not in st.session_state:
         st.session_state.current_stats = {'total': 0, 'counts': {}, 'lane_counts': {}}
@@ -1099,9 +1194,25 @@ def render_live_detection():
     sec_video, sec_metrics, sec_signal = st.columns([2.4, 1.2, 1.2])
 
     with sec_signal:
-        st.subheader("C. Signal Control Panel")
-        simulate_emergency = st.button("🚑 Simulate Emergency", type="primary", use_container_width=True)
-        reset_btn = st.button("Reset", use_container_width=True)
+        st.markdown('''
+        <div style="background: linear-gradient(135deg, #1e3a5f 0%, #0d2137 100%);
+            padding: 0.75rem; border-radius: 0.5rem; margin-bottom: 1rem;">
+            <div style="color: #60a5fa; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.1em;">Section C</div>
+            <div style="color: #f1f5f9; font-size: 1.1rem; font-weight: 700;">Signal Control Panel</div>
+        </div>
+        ''', unsafe_allow_html=True)
+
+        # Emergency and Reset buttons side by side
+        btn_col1, btn_col2 = st.columns(2)
+        with btn_col1:
+            simulate_emergency = st.button("🚑 Emergency", type="primary", use_container_width=True, help="Simulate emergency vehicle detection")
+        with btn_col2:
+            reset_btn = st.button("🔄 Reset All", use_container_width=True, help="Reset all states and stop video")
+
+        # Video loop option
+        st.session_state.setdefault('video_loop_enabled', True)
+        st.checkbox("🔁 Loop Video", value=True, key="video_loop_enabled", help="Auto-restart video when finished")
+
         if simulate_emergency:
             st.session_state.traffic_controller.handle_emergency(
                 st.session_state,
@@ -1110,11 +1221,13 @@ def render_live_detection():
                 frame_width=0
             )
         if reset_btn:
+            # Complete system reset
             st.session_state.emergency_active = False
             st.session_state.emergency_reason = ""
             st.session_state.emergency_sequence_idx = 0
             st.session_state.emergency_lane = None
             st.session_state.emergency_movement_locked = None
+            st.session_state.emergency_direction_locked = None
             st.session_state.emergency_last_seen_ts = 0.0
             st.session_state.emergency_stage_started_ts = 0.0
             st.session_state.prev_emergency_active = False
@@ -1134,80 +1247,146 @@ def render_live_detection():
             st.session_state.signal_target_movement = "NS"
             st.session_state.movement_wait_cycles = {k: 0 for k in MOVEMENT_GROUPS.keys()}
             st.session_state.signal_phase_started_ts = 0.0
+            st.session_state.ambulance_confidence = 0.0
+            st.session_state.emergency_route = []
+            st.session_state.active_intersections = []
+            st.session_state.current_stats = {'total': 0, 'counts': {}, 'lane_counts': {}}
+            # Reset detection service tracking
+            if hasattr(st.session_state, 'detection_service'):
+                st.session_state.detection_service.reset_tracking()
+            st.success("✅ System reset complete")
+            st.rerun()
 
+        # Emergency status display - prominent
         if st.session_state.emergency_active:
-            st.error("🚑 Emergency detected – Activating Green Corridor")
+            amb_conf = st.session_state.get('ambulance_confidence', 0)
+            emg_lane = st.session_state.get('emergency_lane', '')
+            st.markdown(f'''
+            <div style="background: linear-gradient(135deg, #dc2626 0%, #991b1b 100%);
+                padding: 1rem; border-radius: 0.5rem; text-align: center; margin: 0.5rem 0;">
+                <div style="font-size: 1.5rem;">🚑</div>
+                <div style="color: white; font-weight: 700; font-size: 1rem;">GREEN CORRIDOR ACTIVE</div>
+                <div style="color: #fca5a5; font-size: 0.8rem;">{emg_lane} | Conf: {amb_conf:.0%}</div>
+            </div>
+            ''', unsafe_allow_html=True)
         else:
-            st.success("✅ Emergency Status: Normal")
+            st.markdown('''
+            <div style="background: linear-gradient(135deg, #059669 0%, #047857 100%);
+                padding: 0.75rem; border-radius: 0.5rem; text-align: center; margin: 0.5rem 0;">
+                <div style="color: white; font-weight: 600; font-size: 0.9rem;">✅ Normal Operations</div>
+            </div>
+            ''', unsafe_allow_html=True)
 
-        lane_counts = st.session_state.current_stats.get('lane_counts', {})
-        ranked = st.session_state.current_stats.get('ranked', st.session_state.lane_ids)
-        active_lane = st.session_state.current_stats.get('active_lane', "-")
+        # Countdown timer - PROMINENT
         countdown = st.session_state.current_stats.get('active_lane_countdown_s', 0)
         phase_text = st.session_state.current_stats.get('signal_phase', "GREEN")
-        st.metric("Active Lane", active_lane, delta=f"{phase_text} | switch in {countdown}s")
-        st.metric("Current Intersection", st.session_state.current_stats.get('current_intersection', "INT_001"))
-        st.caption("Movement Priority Order")
-        st.write(" → ".join(ranked) if ranked else "-")
-        st.metric("Active Direction", st.session_state.current_stats.get('active_direction', "NORTH_SOUTH"))
-        st.metric("Current Movement", st.session_state.current_stats.get('current_movement', "NS"))
-        st.metric("Next Phase", st.session_state.current_stats.get('next_phase', "YELLOW"))
-        d_counts = st.session_state.current_stats.get('direction_counts', {})
-        st.caption(f"NORTH_SOUTH={d_counts.get('NORTH_SOUTH', 0)} | EAST_WEST={d_counts.get('EAST_WEST', 0)}")
+        phase_colors = {"GREEN": "#22c55e", "YELLOW": "#eab308", "RED": "#ef4444"}
+        st.markdown(f'''
+        <div style="background: #0f172a; border: 2px solid {phase_colors.get(phase_text, "#6b7280")};
+            padding: 0.75rem; border-radius: 0.5rem; text-align: center; margin: 0.5rem 0;">
+            <div style="color: {phase_colors.get(phase_text, "#6b7280")}; font-size: 2rem; font-weight: 800;">{countdown}s</div>
+            <div style="color: #94a3b8; font-size: 0.75rem; text-transform: uppercase;">{phase_text} Phase</div>
+        </div>
+        ''', unsafe_allow_html=True)
+
+        # Active lane and movement info
+        lane_counts = st.session_state.current_stats.get('lane_counts', {})
+        active_lane = st.session_state.current_stats.get('active_lane', "-")
+        current_movement = st.session_state.current_stats.get('current_movement', "NS")
+        st.metric("Active", f"{active_lane} ({current_movement})")
+
+        # Movement counts compact
         mv_counts = st.session_state.current_stats.get('movement_counts', {})
-        st.caption(f"NS={mv_counts.get('NS', 0)} | EW={mv_counts.get('EW', 0)}")
-        if st.session_state.emergency_active and st.session_state.current_stats.get('emergency_lane'):
-            st.caption(
-                f"Emergency override: direction={st.session_state.emergency_direction_locked}, "
-                f"movement={st.session_state.emergency_movement_locked}"
-            )
-        if st.session_state.pedestrian_active:
-            st.warning("🚶 Pedestrian phase active: All vehicle lanes RED")
+        ns_count = mv_counts.get('NS', 0)
+        ew_count = mv_counts.get('EW', 0)
+        st.markdown(f'''
+        <div style="display: flex; gap: 0.5rem; margin: 0.5rem 0;">
+            <div style="flex: 1; background: {'#22c55e20' if current_movement == 'NS' else '#1e293b'}; border: 1px solid {'#22c55e' if current_movement == 'NS' else '#334155'}; padding: 0.5rem; border-radius: 0.25rem; text-align: center;">
+                <div style="color: {'#22c55e' if current_movement == 'NS' else '#94a3b8'}; font-weight: 700;">NS</div>
+                <div style="color: #f1f5f9; font-size: 1.25rem;">{ns_count}</div>
+            </div>
+            <div style="flex: 1; background: {'#22c55e20' if current_movement == 'EW' else '#1e293b'}; border: 1px solid {'#22c55e' if current_movement == 'EW' else '#334155'}; padding: 0.5rem; border-radius: 0.25rem; text-align: center;">
+                <div style="color: {'#22c55e' if current_movement == 'EW' else '#94a3b8'}; font-weight: 700;">EW</div>
+                <div style="color: #f1f5f9; font-size: 1.25rem;">{ew_count}</div>
+            </div>
+        </div>
+        ''', unsafe_allow_html=True)
+
+        # Emergency route if active
         route = st.session_state.current_stats.get('emergency_route', [])
         if route:
-            st.error(f"🚑 Emergency Route: {' -> '.join(route)}")
+            st.markdown(f'''
+            <div style="background: #7f1d1d; padding: 0.5rem; border-radius: 0.25rem; margin: 0.5rem 0;">
+                <div style="color: #fca5a5; font-size: 0.7rem;">🚑 CORRIDOR</div>
+                <div style="color: white; font-weight: 600;">{' → '.join(route)}</div>
+            </div>
+            ''', unsafe_allow_html=True)
 
+        # Lane signal states - compact grid
+        st.markdown('''<div style="color: #94a3b8; font-size: 0.75rem; margin-top: 0.5rem;">Lane Signals</div>''', unsafe_allow_html=True)
         for lane in st.session_state.lane_ids:
             state = st.session_state.signal_state.get(lane, "RED")
             gt = st.session_state.green_times.get(lane, 0)
-            st.metric(
-                lane,
-                state,
-                delta=f"count={lane_counts.get(lane, 0)} | green={gt}s"
-            )
+            count = lane_counts.get(lane, 0)
+            signal_icon = {"GREEN": "🟢", "YELLOW": "🟡", "RED": "🔴"}.get(state, "⚪")
+            st.caption(f"{signal_icon} {lane}: {count} vehicles | {gt}s")
 
     with sec_metrics:
-        st.subheader("B. Traffic Metrics")
+        st.markdown('''
+        <div style="background: linear-gradient(135deg, #1e3a5f 0%, #0d2137 100%);
+            padding: 0.75rem; border-radius: 0.5rem; margin-bottom: 1rem;">
+            <div style="color: #60a5fa; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.1em;">Section B</div>
+            <div style="color: #f1f5f9; font-size: 1.1rem; font-weight: 700;">Traffic Metrics</div>
+        </div>
+        ''', unsafe_allow_html=True)
         total = st.session_state.current_stats.get('total', 0)
         density = st.session_state.current_stats.get('density', "low")
         processing_time_ms = st.session_state.current_stats.get('processing_time_ms', 0.0)
-        st.metric("Total Vehicles", total)
-        st.metric("Density", density.upper())
-        st.metric("Inference", f"{processing_time_ms:.1f} ms")
-        st.caption("Predicted traffic (next 10 sec)")
-        predicted = st.session_state.current_stats.get('predicted', {})
-        for lane in st.session_state.lane_ids:
-            st.metric(
-                f"{lane} (Pred.)",
-                predicted.get(lane, 0),
-                delta=f"current={st.session_state.current_stats.get('lane_counts', {}).get(lane, 0)}"
-            )
-        if st.session_state.current_stats.get('emergency_direction'):
-            st.metric("Emergency Direction", st.session_state.current_stats.get('emergency_direction'))
 
-        st.caption("Per-intersection Signals")
-        network_states = st.session_state.current_stats.get('network_states', {})
-        for int_id in ["INT_001", "INT_002", "INT_003", "INT_004"]:
-            nstate = network_states.get(int_id, {})
-            if nstate:
-                st.metric(
-                    f"{int_id}",
-                    f"{nstate.get('phase', 'RED')} | {nstate.get('active_lane', '-')}",
-                    delta=f"T-{nstate.get('countdown', 0)}s"
-                )
+        # Key metrics in compact cards
+        col_m1, col_m2 = st.columns(2)
+        with col_m1:
+            st.metric("Vehicles", total)
+        with col_m2:
+            density_colors = {"low": "🟢", "medium": "🟡", "high": "🟠", "critical": "🔴"}
+            st.metric("Density", f"{density_colors.get(density, '⚪')} {density.upper()}")
+
+        st.metric("Inference", f"{processing_time_ms:.1f} ms", help="Detection processing time")
+
+        # Prediction section with better formatting
+        st.markdown('''
+        <div style="background: #1e293b; padding: 0.5rem; border-radius: 0.25rem; margin: 0.5rem 0;">
+            <div style="color: #60a5fa; font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.05em;">
+                🔮 Predicted (next 10 sec)
+            </div>
+        </div>
+        ''', unsafe_allow_html=True)
+        predicted = st.session_state.current_stats.get('predicted', {})
+        lane_counts = st.session_state.current_stats.get('lane_counts', {})
+        for lane in st.session_state.lane_ids:
+            curr = lane_counts.get(lane, 0)
+            pred = predicted.get(lane, 0)
+            delta = pred - curr
+            delta_str = f"+{delta}" if delta > 0 else str(delta)
+            st.metric(f"{lane}", f"{pred}", delta=delta_str, delta_color="normal" if delta == 0 else ("inverse" if delta < 0 else "normal"))
+
+        # Network status - compact
+        if st.session_state.current_stats.get('emergency_direction'):
+            st.markdown(f'''
+            <div style="background: #7f1d1d; padding: 0.5rem; border-radius: 0.25rem; margin: 0.5rem 0;">
+                <div style="color: #fca5a5; font-size: 0.7rem;">Emergency Direction</div>
+                <div style="color: white; font-weight: 600;">{st.session_state.current_stats.get('emergency_direction')}</div>
+            </div>
+            ''', unsafe_allow_html=True)
 
     with sec_video:
-        st.subheader("A. Live Video Feed")
+        st.markdown('''
+        <div style="background: linear-gradient(135deg, #1e3a5f 0%, #0d2137 100%);
+            padding: 0.75rem; border-radius: 0.5rem; margin-bottom: 1rem;">
+            <div style="color: #60a5fa; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.1em;">Section A</div>
+            <div style="color: #f1f5f9; font-size: 1.1rem; font-weight: 700;">Live Video Feed</div>
+        </div>
+        ''', unsafe_allow_html=True)
         source_type = st.radio(
             "Video Source",
             ["Upload Video", "Upload Image", "Test Frame", "Webcam"],
@@ -1273,9 +1452,13 @@ def render_live_detection():
                     should_rerun = True
 
             if st.session_state.last_display_frame_rgb is not None:
+                loop_indicator = "🔁" if st.session_state.get("video_loop_enabled", True) else ""
+                frame_idx = st.session_state.video_frame_idx % max(1, st.session_state.video_total_frames)
+                if frame_idx == 0 and st.session_state.video_frame_idx > 0:
+                    frame_idx = st.session_state.video_total_frames
                 st.image(
                     st.session_state.last_display_frame_rgb,
-                    caption=f"Frame {min(st.session_state.video_frame_idx, st.session_state.video_total_frames)}/{st.session_state.video_total_frames}",
+                    caption=f"{loop_indicator} Frame {frame_idx}/{st.session_state.video_total_frames}",
                     use_container_width=True
                 )
             elif uploaded_video is not None and video_ready:
