@@ -93,6 +93,47 @@ RESIZE_HEIGHT = 480
 # Dashboard refresh rate (seconds)
 DASHBOARD_REFRESH_RATE = 2
 
+# -------- CAMERA CONFIGURATION --------
+# Demo mode: Single camera with virtual lane division
+# Real mode: Multiple cameras, one per approach
+#
+# DEPLOYMENT MODES:
+#
+# 1. SINGLE CAMERA (Demo/Prototype)
+#    - One camera captures entire intersection
+#    - Frame divided into 4 virtual lanes by X-position
+#    - Use case: Hackathon, testing, proof-of-concept
+#    - Set: CAMERA_MODE="single"
+#
+# 2. MULTI-CAMERA (Production)
+#    - 4 separate cameras, one per approach direction
+#    - North camera → Lane 1 (NORTH), East camera → Lane 2, etc.
+#    - Superior accuracy for complex intersections
+#    - Requires camera synchronization (NTP recommended)
+#    - Set: CAMERA_MODE="multi"
+#    - Configure: MULTI_CAMERA_FEEDS with your camera URLs
+#
+# Camera mode: "single" (demo) or "multi" (real deployment)
+CAMERA_MODE = os.getenv("CAMERA_MODE", "single")
+
+# Lane-to-Direction mapping
+# In single-camera mode: lanes are virtual divisions of the frame
+# In multi-camera mode: each camera feeds one lane/direction
+LANE_DIRECTION_MAP = {
+    "Lane 1": {"direction": "NORTH", "movement": "NS", "camera_id": "cam_north"},
+    "Lane 2": {"direction": "EAST",  "movement": "EW", "camera_id": "cam_east"},
+    "Lane 3": {"direction": "SOUTH", "movement": "NS", "camera_id": "cam_south"},
+    "Lane 4": {"direction": "WEST",  "movement": "EW", "camera_id": "cam_west"},
+}
+
+# For multi-camera mode: camera feed URLs
+MULTI_CAMERA_FEEDS = {
+    "cam_north": {"name": "North Approach", "url": "rtsp://cam1.local/stream", "lane": "Lane 1"},
+    "cam_east":  {"name": "East Approach",  "url": "rtsp://cam2.local/stream", "lane": "Lane 2"},
+    "cam_south": {"name": "South Approach", "url": "rtsp://cam3.local/stream", "lane": "Lane 3"},
+    "cam_west":  {"name": "West Approach",  "url": "rtsp://cam4.local/stream", "lane": "Lane 4"},
+}
+
 # -------- Modular traffic-control constants --------
 LANE_IDS = ["Lane 1", "Lane 2", "Lane 3", "Lane 4"]
 

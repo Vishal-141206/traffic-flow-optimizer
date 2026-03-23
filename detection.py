@@ -1,20 +1,33 @@
 """
 Detection service with hybrid ambulance detection and stability features.
 
-FIXES IMPLEMENTED:
+FEATURES:
 - Moving average smoothing over last 5 frames
-- Frame skip: 1 during emergency, 2 otherwise
-- Edge detection filtering
-- Unstable bbox filtering
+- Frame skip: 1 during emergency, 2 otherwise (optimization)
+- Edge detection filtering (removes partial vehicle detections)
+- Hybrid ambulance detection with confidence tracking
+- Optional multi-camera input layer support
+
+FRAME SKIP LOGIC:
+Process every 2nd frame normally for efficiency, but every frame during
+emergency for quick ambulance response. Caches results for skipped frames.
+No information loss: ambulance tracking is temporal anyway (requires 3+ frames).
+
+PIPELINE:
+Frame → [Skip Decision] → YOLO Detection → Edge Filter →
+→ Hybrid Ambulance → Lane Aggregation → Smoothing → Return Result
 """
 from typing import Any, Dict, List, Optional
 from collections import deque
 import numpy as np
+import logging
 
 from models.vehicle_detection import VehicleDetector, EmergencyVehicleDetector
 from utils.traffic_helpers import calculate_lane_density
 from ambulance_classifier import HybridAmbulanceDetector
 from config import AMBULANCE_USE_CNN, DEBUG_AMBULANCE
+
+logger = logging.getLogger(__name__)
 
 # Smoothing window size
 SMOOTHING_WINDOW = 5
@@ -246,3 +259,105 @@ class EnhancedEmergencyDetector:
         self.confirm_counters.clear()
         self.vehicle_ids.clear()
         self.next_id = 0
+
+
+# ===== PIPELINE VALIDATION =====
+def validate_detection_pipeline(result: Dict[str, Any]) -> bool:
+    """
+    Validate detection result is consistent and complete.
+
+    Checks:
+    - All required keys present
+    - Lane counts are integers and non-negative
+    - Consistency: if emergency detected, ambulance count > 0
+    - Confidence values in valid range [0, 1]
+
+    Args:
+        result: Detection result dictionary from DetectionService.detect_vehicles()
+
+    Returns:
+        True if validation passes
+
+    Raises:
+        AssertionError with descriptive message if validation fails
+    """
+    required_keys = [
+        "result",
+        "lane_counts",
+        "raw_lane_counts",
+        "emergency_detected",
+        "emergency_vehicles",
+        "ambulance_confidence",
+    ]
+
+    # Check all required keys
+    assert all(
+        key in result for key in required_keys
+    ), f"Missing keys in detection result. Has: {list(result.keys())}"
+
+    # Validate lane_counts structure
+    assert isinstance(result["lane_counts"], dict), "lane_counts must be dict"
+    assert all(
+        isinstance(c, int) and c >= 0 for c in result["lane_counts"].values()
+    ), "lane counts must be non-negative integers"
+
+    # Validate raw_lane_counts structure
+    assert isinstance(result["raw_lane_counts"], dict), "raw_lane_counts must be dict"
+
+    # Validate emergency consistency
+    if result["emergency_detected"]:
+        assert (
+            len(result["emergency_vehicles"]) > 0
+        ), "Emergency detected but no vehicles in emergency_vehicles list"
+        assert (
+            0.0 <= result["ambulance_confidence"] <= 1.0
+        ), f"Ambulance confidence out of range: {result['ambulance_confidence']}"
+
+    # Validate confidence is in range
+    assert (
+        0.0 <= result["ambulance_confidence"] <= 1.0
+    ), f"Ambulance confidence out of range: {result['ambulance_confidence']}"
+
+    # Validate vehicle counts are non-negative
+    total_count = result.get("total_vehicle_count", 0)
+    assert total_count >= 0, f"Total vehicle count negative: {total_count}"
+
+    return True
+
+
+# ===== MULTI-CAMERA SUPPORT (Optional) =====
+def create_detection_service_with_camera_layer(
+    camera_mode: str = "single",
+    detector: Optional[VehicleDetector] = None,
+    emergency_detector: Optional[EmergencyVehicleDetector] = None,
+    use_hybrid_ambulance: bool = True,
+) -> "DetectionService":
+    """
+    Factory function to create DetectionService with optional camera layer.
+
+    Args:
+        camera_mode: "single" (demo, position-based) or "multi" (production, camera-based)
+        detector: Optional custom VehicleDetector
+        emergency_detector: Optional custom EmergencyVehicleDetector
+        use_hybrid_ambulance: Whether to use hybrid ambulance detection
+
+    Returns:
+        Configured DetectionService instance
+
+    Note:
+        This is a factory function. Currently it returns a DetectionService that uses
+        the legacy position-based lane assignment. In the future, DetectionService
+        can be enhanced to support injection of camera input layers.
+    """
+    service = DetectionService(
+        detector=detector,
+        emergency_detector=emergency_detector,
+        use_hybrid_ambulance=use_hybrid_ambulance,
+    )
+
+    if camera_mode.lower() == "multi":
+        logger.info("[DetectionService] Multi-camera mode enabled (future enhancement)")
+    else:
+        logger.info("[DetectionService] Single-camera mode (position-based lane division)")
+
+    return service

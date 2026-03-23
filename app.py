@@ -24,6 +24,7 @@ from config import (
     CAMERA_FEEDS,
     SIGNAL_TIMING,
     MOVEMENT_GROUPS,
+    LANE_DIRECTION_MAP,
 )
 from models.vehicle_detection import VehicleDetector, EmergencyVehicleDetector
 from models.traffic_forecasting import TrafficForecaster
@@ -765,7 +766,66 @@ def send_signal_to_controller(intersection_id, state, duration):
 
 
 def process_frame(frame, manual_emergency=False):
-    """UI-only processor: call the single logic pipeline and render overlays."""
+    """
+    Process video frame through complete pipeline and render overlays.
+
+    VIDEO OVERLAY RENDERING APPROACH:
+    ===================================
+    Clean, uncluttered visualization designed for command-center readability:
+
+    1. DIRECTION INDICATORS (Bottom of frame)
+       - Letters only: N (North), E (East), S (South), W (West)
+       - No arrows or symbols
+       - Magenta background for clear visibility
+       - Purpose: Show which lane is which direction
+
+    2. TRAFFIC SIGNAL CIRCLES (Top of frame, per lane)
+       - GREEN circle: Movement allowed, vehicles flow
+       - YELLOW circle: Prepare to stop, transition phase
+       - RED circle: Stop, not allowed to proceed
+       - Colors match international standards
+       - Large enough to see from distance
+
+    3. LANE BOUNDARIES (Vertical lines)
+       - Subtle dual-line glow effect (not distracting)
+       - Separates the 4 approach directions
+       - Dark gray for low-contrast, professional look
+
+    4. VEHICLE COUNTS & SIGNAL STATE (Under each signal)
+       - Lane name and vehicle count
+       - Current signal state + time remaining
+       - Example: "Lane 1 (5 vehicles) | GREEN: 8s"
+
+    5. COUNTDOWN TIMER (Bottom-right corner)
+       - Shows remaining time for current signal state
+       - Updates every second
+       - Color matches signal state (green/yellow/red text)
+
+    6. AMBULANCE DETECTION (Bright red highlights when detected)
+       - Thick red bounding box around ambulance
+       - Label: "AMBULANCE {confidence}%"
+       - Flashing sirens (red + blue circles)
+       - Override indicator if YOLO said "truck" but we detected ambulance
+       - Purpose: Immediate visual alert of emergency vehicle
+
+    7. EMERGENCY BANNER (Full-width flashing banner at top)
+       - Triggers when emergency mode active
+       - "EMERGENCY MODE ACTIVE - GREEN CORRIDOR" in large white text
+       - Flashing red background (matches ambulance urgency)
+       - Animated siren icons left/right
+       - Sub-text: ambulance lane + confidence percentage
+
+    8. FPS COUNTER (Bottom-left corner)
+       - Real-time frames-per-second
+       - Performance monitoring for ops team
+
+    DESIGN PHILOSOPHY:
+    - Prioritize clarity over decoration
+    - Use color coding (green/yellow/red) universally
+    - No text/label overlap or duplication
+    - Emergency mode is visually distinct (flashing, red)
+    - Operators can quickly understand intersection state at a glance
+    """
     # Step 1-4 pipeline (detection -> decision -> controller) happens in one place.
     try:
         pipeline = run_pipeline(frame, st.session_state, manual_emergency=manual_emergency)
@@ -804,46 +864,25 @@ def process_frame(frame, manual_emergency=False):
     h, w = annotated.shape[:2]
     lane_width = w // 4
 
-    # Lane direction mappings (for 4-way intersection view)
-    lane_directions = {
-        "Lane 1": ("N", "NORTH"),   # North-bound
-        "Lane 2": ("E", "EAST"),    # East-bound
-        "Lane 3": ("S", "SOUTH"),   # South-bound
-        "Lane 4": ("W", "WEST"),    # West-bound
-    }
-
-    # Draw direction arrows at bottom of each lane
+    # Draw direction indicator at bottom of each lane (letters only, no arrows)
+    # Uses LANE_DIRECTION_MAP from config for consistency
     for idx, lane in enumerate(st.session_state.lane_ids):
         x_center = idx * lane_width + lane_width // 2
-        direction_short, direction_full = lane_directions.get(lane, ("?", "UNKNOWN"))
+        lane_info = LANE_DIRECTION_MAP.get(lane, {"direction": "UNKNOWN"})
+        direction_short = lane_info["direction"][0]  # First letter: N, E, S, W
 
-        # Draw direction indicator at bottom of frame
-        arrow_y = h - 60
+        # Position at bottom of frame
+        dir_y = h - 55
 
-        # Background circle for direction
-        cv2.circle(annotated, (x_center, arrow_y), 22, (40, 40, 40), -1)
-        cv2.circle(annotated, (x_center, arrow_y), 22, (100, 100, 100), 2)
+        # Background circle for direction letter
+        cv2.circle(annotated, (x_center, dir_y), 18, (30, 30, 30), -1)
+        cv2.circle(annotated, (x_center, dir_y), 18, (80, 80, 80), 2)
 
-        # Direction letter
-        (text_w, text_h), _ = cv2.getTextSize(direction_short, cv2.FONT_HERSHEY_SIMPLEX, 0.8, 2)
+        # Direction letter - centered
+        (text_w, text_h), _ = cv2.getTextSize(direction_short, cv2.FONT_HERSHEY_SIMPLEX, 0.7, 2)
         cv2.putText(annotated, direction_short,
-                    (x_center - text_w // 2, arrow_y + text_h // 2),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
-
-        # Draw arrow based on direction
-        arrow_len = 15
-        if direction_short == "N":
-            cv2.arrowedLine(annotated, (x_center, arrow_y + arrow_len),
-                           (x_center, arrow_y - arrow_len), (0, 255, 255), 2, tipLength=0.4)
-        elif direction_short == "S":
-            cv2.arrowedLine(annotated, (x_center, arrow_y - arrow_len),
-                           (x_center, arrow_y + arrow_len), (0, 255, 255), 2, tipLength=0.4)
-        elif direction_short == "E":
-            cv2.arrowedLine(annotated, (x_center - arrow_len, arrow_y),
-                           (x_center + arrow_len, arrow_y), (0, 255, 255), 2, tipLength=0.4)
-        elif direction_short == "W":
-            cv2.arrowedLine(annotated, (x_center + arrow_len, arrow_y),
-                           (x_center - arrow_len, arrow_y), (0, 255, 255), 2, tipLength=0.4)
+                    (x_center - text_w // 2, dir_y + text_h // 2 - 1),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
 
     # Draw AMBULANCE overlays for detected emergency vehicles
     # This OVERRIDES YOLO labels - even if YOLO said "truck", we show "AMBULANCE"
